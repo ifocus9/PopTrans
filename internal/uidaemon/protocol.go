@@ -17,9 +17,10 @@ const (
 	EndpointShowResult    = "/show/result"
 	EndpointHide          = "/hide"
 	EndpointShutdown      = "/shutdown"
-	EndpointNotifyHidden     = "/notify/hidden"
-	EndpointNotifyConfig     = "/notify/config-saved"
-	EndpointNotifyHotkeyHold = "/notify/hotkey-hold"
+	EndpointNotifyHidden      = "/notify/hidden"
+	EndpointNotifyConfig      = "/notify/config-saved"
+	EndpointNotifyHotkeyHold  = "/notify/hotkey-hold"
+	EndpointNotifyWakeBackend = "/notify/wake-backend"
 
 	headerToken = "X-PopTrans-Token"
 )

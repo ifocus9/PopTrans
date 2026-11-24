@@ -85,6 +85,16 @@ func (s *CallbackServer) Start() (url, token string, err error) {
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc(EndpointNotifyWakeBackend, s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if s.onEvent != nil {
+			s.onEvent(EventWakeBackend)
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	}))
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 	s.token = token
@@ -152,6 +162,11 @@ func (c *NotifyClient) ConfigSaved(ctx context.Context) error {
 // key combination so Windows does not intercept existing hotkeys before WebView.
 func (c *NotifyClient) HotkeyHold(ctx context.Context, paused bool) error {
 	return c.post(ctx, EndpointNotifyHotkeyHold, HotkeyHoldPayload{Paused: paused})
+}
+
+// WakeBackend asks the host process to ensure the AI backend is started.
+func (c *NotifyClient) WakeBackend(ctx context.Context) error {
+	return c.post(ctx, EndpointNotifyWakeBackend, map[string]any{"ok": true})
 }
 
 func (c *NotifyClient) post(ctx context.Context, path string, body any) error {

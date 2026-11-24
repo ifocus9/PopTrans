@@ -323,3 +323,72 @@ func TestOCRImageAndTranslateMeasureElapsed(t *testing.T) {
 		t.Fatalf("expected measured translation elapsed ms >= 10, got %d", trRes.ElapsedMS)
 	}
 }
+
+func TestStateClearsStaleEngineReadyAndWakesBackend(t *testing.T) {
+	events := make(chan int, 4)
+	cb := uidaemon.NewCallbackServer(func(event int) {
+		events <- event
+	})
+	url, token, err := cb.Start()
+	if err != nil {
+		t.Fatalf("start callback server: %v", err)
+	}
+	defer cb.Stop()
+
+	deadSrv := httptest.NewServer(http.NotFoundHandler())
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	app := NewApp(t.TempDir(), LaunchOptions{
+		Daemon:        true,
+		CallbackURL:   url,
+		CallbackToken: token,
+	})
+	app.mu.Lock()
+	app.applyHealthToStartupLocked(backend.Health{TranslatorReady: true})
+	app.mode = "translate"
+	app.visible = true
+	app.client = backend.NewClient(deadURL)
+	app.clientBaseURL = deadURL
+	app.mu.Unlock()
+
+	state, err := app.State()
+	if err != nil {
+		t.Fatalf("State() failed: %v", err)
+	}
+	if state.Health.TranslatorReady {
+		t.Fatal("expected TranslatorReady=false when backend is unreachable")
+	}
+	if state.StartupStatus == "引擎就绪" || state.StartupStatus == "" {
+		t.Fatalf("expected stale 引擎就绪 to be replaced, got %q", state.StartupStatus)
+	}
+
+	select {
+	case event := <-events:
+		if event != uidaemon.EventWakeBackend {
+			t.Fatalf("event = %d, want EventWakeBackend (%d)", event, uidaemon.EventWakeBackend)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected State() to trigger WakeBackend notification")
+	}
+}
+
+func TestSaveConfigUpdatesBackendClientPort(t *testing.T) {
+	app := NewApp(t.TempDir(), LaunchOptions{Daemon: true})
+	cfg := config.Default
+	cfg.ServerPort = 19191
+
+	if err := app.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+
+	app.mu.Lock()
+	baseURL := app.clientBaseURL
+	app.mu.Unlock()
+	if baseURL != "http://127.0.0.1:19191" {
+		t.Fatalf("clientBaseURL = %q, want http://127.0.0.1:19191", baseURL)
+	}
+	if app.backendClient() == nil {
+		t.Fatal("expected non-nil backend client")
+	}
+}

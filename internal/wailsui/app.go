@@ -33,7 +33,6 @@ const (
 type App struct {
 	ctx        context.Context
 	baseDir    string
-	client     *backend.Client
 	supervisor *backend.Supervisor
 
 	daemonMode    bool
@@ -43,6 +42,8 @@ type App struct {
 	server        *uidaemon.Server
 
 	mu             sync.Mutex
+	client         *backend.Client
+	clientBaseURL  string
 	mode           string
 	visible        bool
 	settingsOpen   bool
@@ -52,6 +53,8 @@ type App struct {
 	startupStatus  string
 	startupError   string
 	startupStarted time.Time
+	monitorRunning bool
+	lastWakeSent   time.Time
 	idleTimer      *time.Timer
 	idleTimeout    time.Duration
 	mainWidth      int
@@ -139,7 +142,8 @@ func NewApp(baseDir string, launch LaunchOptions) *App {
 	if err != nil {
 		cfg = config.Default
 	}
-	client := backend.NewClient(config.BackendURL(cfg.ServerPort))
+	baseURL := config.BackendURL(cfg.ServerPort)
+	client := backend.NewClient(baseURL)
 	mode := launch.Mode
 	if mode == "" {
 		mode = "settings"
@@ -147,6 +151,7 @@ func NewApp(baseDir string, launch LaunchOptions) *App {
 	app := &App{
 		baseDir:       baseDir,
 		client:        client,
+		clientBaseURL: baseURL,
 		supervisor:    backend.NewSupervisor(baseDir, client),
 		daemonMode:    launch.Daemon,
 		mode:          mode,
@@ -196,7 +201,7 @@ func (a *App) Startup(ctx context.Context) {
 		runtime.WindowSetMinSize(ctx, MainMinWidth, MainMinHeight)
 		// The host process starts the backend. Poll its health here so the
 		// non-blocking workbench badge/banner reflects download/load progress.
-		go a.monitorStartup()
+		a.ensureStartupMonitor()
 		return
 	}
 
@@ -260,7 +265,61 @@ func (a *App) applyHealthToStartupLocked(health backend.Health) (ready bool) {
 	return false
 }
 
+func (a *App) backendClient() *backend.Client {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.client
+}
+
+func (a *App) syncBackendClientPort(port int) {
+	targetURL := config.BackendURL(port)
+	a.mu.Lock()
+	if a.clientBaseURL != targetURL {
+		a.client = backend.NewClient(targetURL)
+		a.clientBaseURL = targetURL
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) ensureStartupMonitor() {
+	a.mu.Lock()
+	if a.monitorRunning || a.ctx == nil {
+		a.mu.Unlock()
+		return
+	}
+	a.monitorRunning = true
+	a.mu.Unlock()
+	go a.monitorStartup()
+}
+
+func (a *App) notifyWakeBackend() {
+	if a.notify == nil {
+		return
+	}
+	a.mu.Lock()
+	if time.Since(a.lastWakeSent) < 3*time.Second {
+		a.mu.Unlock()
+		return
+	}
+	a.lastWakeSent = time.Now()
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := a.notify.WakeBackend(ctx); err != nil {
+			log.Printf("notify wake backend failed: %v", err)
+		}
+	}()
+}
+
 func (a *App) monitorStartup() {
+	defer func() {
+		a.mu.Lock()
+		a.monitorRunning = false
+		a.mu.Unlock()
+	}()
+
 	ctx := a.ctx
 	if ctx == nil {
 		return
@@ -270,28 +329,37 @@ func (a *App) monitorStartup() {
 	deadline := time.NewTimer(backend.StartupReadyTimeout)
 	defer deadline.Stop()
 	connFailCount := 0
+
+	checkOnce := func() bool {
+		healthCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		health, err := a.backendClient().Health(healthCtx)
+		cancel()
+
+		a.mu.Lock()
+		var ready bool
+		if err != nil {
+			connFailCount++
+			a.startupStatus = "正在连接本地服务..."
+			if connFailCount >= 20 {
+				a.startupError = "无法连接本地 AI 服务"
+			}
+		} else {
+			connFailCount = 0
+			ready = a.applyHealthToStartupLocked(health)
+		}
+		a.mu.Unlock()
+		a.emitState()
+		return ready
+	}
+
+	if checkOnce() {
+		return
+	}
+
 	for {
 		select {
 		case <-ticker.C:
-			healthCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			health, err := a.client.Health(healthCtx)
-			cancel()
-
-			a.mu.Lock()
-			var ready bool
-			if err != nil {
-				connFailCount++
-				a.startupStatus = "正在连接本地服务..."
-				if connFailCount >= 20 {
-					a.startupError = "无法连接本地 AI 服务"
-				}
-			} else {
-				connFailCount = 0
-				ready = a.applyHealthToStartupLocked(health)
-			}
-			a.mu.Unlock()
-			a.emitState()
-			if ready {
+			if checkOnce() {
 				return
 			}
 		case <-deadline.C:
@@ -419,7 +487,7 @@ func (a *App) State() (UIState, error) {
 	a.mu.Unlock()
 	if mode == "settings" || mode == "translate" || state.StartupLoading {
 		healthCtx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-		health, healthErr := a.client.Health(healthCtx)
+		health, healthErr := a.backendClient().Health(healthCtx)
 		cancel()
 		state.Health = health
 		if healthErr == nil {
@@ -429,6 +497,19 @@ func (a *App) State() (UIState, error) {
 			state.StartupStatus = a.startupStatus
 			state.StartupError = a.startupError
 			a.mu.Unlock()
+		} else {
+			a.mu.Lock()
+			if a.startupStatus == "" || a.startupStatus == "引擎就绪" {
+				a.startupStatus = "正在连接本地服务..."
+			}
+			state.StartupStatus = a.startupStatus
+			state.StartupError = a.startupError
+			shouldWake := a.daemonMode && a.visible
+			a.mu.Unlock()
+			if shouldWake {
+				a.ensureStartupMonitor()
+				a.notifyWakeBackend()
+			}
 		}
 	}
 	return state, nil
@@ -441,6 +522,7 @@ func (a *App) SaveConfig(cfg config.Config) error {
 	if err := config.Save(a.baseDir, cfg); err != nil {
 		return err
 	}
+	a.syncBackendClientPort(cfg.ServerPort)
 	a.notifyConfigSaved()
 	return nil
 }
@@ -455,8 +537,15 @@ func (a *App) Translate(text string) (TranslateResult, error) {
 	defer cancel()
 
 	startedAt := time.Now()
-	result, err := a.client.Translate(ctx, text)
+	result, err := a.backendClient().Translate(ctx, text)
 	if err != nil {
+		if a.daemonMode {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) {
+				a.ensureStartupMonitor()
+				a.notifyWakeBackend()
+			}
+		}
 		return TranslateResult{}, err
 	}
 	return TranslateResult{
@@ -478,8 +567,15 @@ func (a *App) OCRImage(imageBase64 string) (OCRResult, error) {
 	defer cancel()
 
 	startedAt := time.Now()
-	text, err := a.client.OCRImage(ctx, imgBytes)
+	text, err := a.backendClient().OCRImage(ctx, imgBytes)
 	if err != nil {
+		if a.daemonMode {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) {
+				a.ensureStartupMonitor()
+				a.notifyWakeBackend()
+			}
+		}
 		return OCRResult{}, err
 	}
 	return OCRResult{
@@ -667,6 +763,12 @@ func (a *App) showMainMode(mode string) error {
 	a.mode = mode
 	a.visible = true
 	a.settingsOpen = true
+	if a.startupStatus == "引擎就绪" {
+		a.startupStatus = ""
+	}
+	if a.startupError == "无法连接本地 AI 服务" {
+		a.startupError = ""
+	}
 	a.cancelIdleExitLocked()
 	a.mu.Unlock()
 
@@ -674,6 +776,7 @@ func (a *App) showMainMode(mode string) error {
 	runtime.WindowUnminimise(a.ctx)
 	runtime.WindowShow(a.ctx)
 	a.emitState()
+	a.ensureStartupMonitor()
 	return nil
 }
 

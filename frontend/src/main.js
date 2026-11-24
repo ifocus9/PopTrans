@@ -495,9 +495,11 @@ function engineStatusInfo() {
 
   const healthStatus = (state.health?.translator_status || "").trim()
   const errText = (state.startup_error || "").trim()
+  const rawStartupStatus = (state.startup_status || "").trim()
+  const startupStatus = rawStartupStatus === "引擎就绪" ? "" : rawStartupStatus
   const statusText = (
     healthStatus ||
-    state.startup_status ||
+    startupStatus ||
     "正在后台准备翻译模型..."
   ).trim()
 

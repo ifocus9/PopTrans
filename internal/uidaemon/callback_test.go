@@ -72,3 +72,31 @@ func TestCallbackServerRejectsInvalidHotkeyHoldPayload(t *testing.T) {
 	}
 }
 
+func TestCallbackServerWakeBackendEvent(t *testing.T) {
+	events := make(chan int, 2)
+	server := NewCallbackServer(func(event int) {
+		events <- event
+	})
+	url, token, err := server.Start()
+	if err != nil {
+		t.Fatalf("start callback server: %v", err)
+	}
+	defer server.Stop()
+
+	client := NewNotifyClient(url, token)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := client.WakeBackend(ctx); err != nil {
+		t.Fatalf("wake backend: %v", err)
+	}
+	select {
+	case event := <-events:
+		if event != EventWakeBackend {
+			t.Fatalf("event = %d, want %d", event, EventWakeBackend)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wake backend event not delivered")
+	}
+}
+
