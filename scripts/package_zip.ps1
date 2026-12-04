@@ -72,7 +72,7 @@ try {
     }
 
     # Ensure empty models directory structure is preserved if models dir existed
-    $targetModelsDir = Join-Path $tempStaging "models\Hy-MT2-1.8B-GGUF"
+    $targetModelsDir = Join-Path $tempStaging "models\Hy-MT3-1.8B-GGUF"
     if (-not (Test-Path $targetModelsDir)) {
         New-Item -ItemType Directory -Path $targetModelsDir -Force | Out-Null
     }

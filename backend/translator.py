@@ -1,7 +1,7 @@
 """
-translator.py — Hy-MT2-1.8B 翻译引擎模块
+translator.py — Hy-MT3-1.8B 翻译引擎模块
 
-使用腾讯 Hy-MT2-1.8B 提供高质量离线翻译。
+使用腾讯 Hy-MT3-1.8B 提供高质量离线翻译。
 支持多语言翻译，未指定目标语言时默认进行中英文互译。
 使用 llama-cpp-python 进行推理，支持 CPU 加速。
 """
@@ -25,13 +25,13 @@ logger = logging.getLogger(__name__)
 
 # ── 模型配置 ──────────────────────────────────────────────
 
-MODEL_ID = "tencent/Hy-MT2-1.8B-GGUF"
-MODELSCOPE_MODEL_ID = "Tencent-Hunyuan/Hy-MT2-1.8B-GGUF"
-MODEL_FILENAME = "Hy-MT2-1.8B-Q4_K_M.gguf"
+MODEL_ID = "tencent/Hy-MT3-1.8B-GGUF"
+MODELSCOPE_MODEL_ID = "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF"
+MODEL_FILENAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 
 _BASE_DIR = os.fspath(application_dir())
 
-MODEL_DIR = os.path.join(_BASE_DIR, "models", "Hy-MT2-1.8B-GGUF")
+MODEL_DIR = os.path.join(_BASE_DIR, "models", "Hy-MT3-1.8B-GGUF")
 MODEL_PATH = os.path.join(MODEL_DIR, MODEL_FILENAME)
 
 MODEL_SOURCE_MODELSCOPE = "modelscope"
@@ -44,7 +44,7 @@ os.environ.setdefault("HF_ENDPOINT", HF_ENDPOINT)
 # 离线模式开关：设置环境变量 POPTRANS_OFFLINE=1 时禁止联网下载（其余情况本地缺模型即自动下载）。
 _OFFLINE_MODE = os.environ.get("POPTRANS_OFFLINE", "").strip() == "1"
 
-# Hy-MT2 推荐参数
+# Hy-MT3 推荐参数
 MODEL_N_CTX = 1536
 TRANSLATION_MAX_TOKENS = 384
 CACHE_MAX_ENTRIES = 256
@@ -333,7 +333,7 @@ PROMPT_TEMPLATE = (
 
 
 def build_translation_prompt(target_lang: str, source_text: str) -> str:
-    """Build the official Hy-MT2 default-translation instruction."""
+    """Build the official Hy-MT3 default-translation instruction."""
     return PROMPT_TEMPLATE.format(
         target_lang=LANG_NAMES_EN[target_lang],
         source_text=source_text,
@@ -382,14 +382,15 @@ def _hard_split_by_tokens(text: str, max_tokens: int) -> list[str]:
     return pieces
 
 
-def _split_long_text(text: str):
+def _split_long_text(text: str, token_counter=None):
     """把超长源文按句子边界拆成可放入单次上下文的块。
 
     Returns:
         (chunks, split): split 为 True 表示发生了分块。
         未超限时直接返回 [text], False，保持原有单次推理路径。
     """
-    if estimate_tokens(text) <= SOURCE_MAX_TOKENS:
+    count_tokens = token_counter or estimate_tokens
+    if count_tokens(text) <= SOURCE_MAX_TOKENS:
         return [text], False
 
     parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p and p.strip()]
@@ -400,7 +401,7 @@ def _split_long_text(text: str):
     current = []
     current_tokens = 0
     for part in parts:
-        part_tokens = estimate_tokens(part)
+        part_tokens = count_tokens(part)
         if part_tokens > SOURCE_MAX_TOKENS:
             if current:
                 chunks.append("\n".join(current))
@@ -529,7 +530,7 @@ def _resolve_n_threads(configured: Optional[int] = None) -> int:
 
 
 class Translator:
-    """Hy-MT2-1.8B 翻译引擎封装（使用 llama-cpp-python）"""
+    """Hy-MT3-1.8B 翻译引擎封装（使用 llama-cpp-python）"""
 
     # 中文 Unicode 范围正则
     _CJK_PATTERN = re.compile(r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]')
@@ -597,11 +598,14 @@ class Translator:
                             "当前为离线模式（POPTRANS_OFFLINE=1），已禁止联网下载。"
                             "请将模型文件放置到上述路径，或取消离线模式后重试。"
                         )
-                    update_status("首次使用需下载 Hy-MT2 模型（约 1.13GB）...")
+                    update_status("首次使用需下载 Hy-MT3 模型（约 1.26GB）...")
                     self._download_model(update_status)
 
                 update_status("正在加载翻译模型...")
                 self._load_model()
+                loaded_status = self._status_message
+                self._warmup_model()
+                self._status_message = loaded_status
 
                 self.ready = True
                 update_status(self._status_message)
@@ -617,7 +621,7 @@ class Translator:
                     on_ready(False)
 
     def _download_model(self, update_status):
-        """按配置下载源下载 Hy-MT2 GGUF 模型（支持断点续传、重试）"""
+        """按配置下载源下载 Hy-MT3 GGUF 模型（支持断点续传、重试）"""
         import requests
 
         source, base_url = _read_model_download_config()
@@ -635,7 +639,7 @@ class Translator:
             raise RuntimeError(f"模型下载地址不安全，已拒绝: {e}") from e
 
         # 探测文件大小（最多重试 5 次）
-        total_size = 1133080448
+        total_size = 1348432160
         for attempt in range(1, 6):
             try:
                 with _request_with_validated_redirects(
@@ -658,7 +662,7 @@ class Translator:
             except Exception as e:
                 logger.warning("探测模型大小第 %d/5 次失败: %s", attempt, e)
                 if attempt == 5:
-                    update_status("无法获取模型大小，使用默认 1.13GB 继续下载")
+                    update_status("无法获取模型大小，使用默认 1.26GB 继续下载")
                 else:
                     update_status(f"连接 {source_label} 失败，正在重试（{attempt}/5）...")
                     time.sleep(1)
@@ -793,13 +797,27 @@ class Translator:
         self._actual_threads = n_threads
 
         def load_llama(n_gpu_layers: int):
-            return Llama(
-                model_path=MODEL_PATH,
-                n_ctx=MODEL_N_CTX,
-                n_gpu_layers=n_gpu_layers,
-                n_threads=n_threads,
-                verbose=False,
-            )
+            common_kwargs = {
+                "model_path": MODEL_PATH,
+                "n_ctx": MODEL_N_CTX,
+                "n_gpu_layers": n_gpu_layers,
+                "n_threads": n_threads,
+                "verbose": False,
+            }
+            try:
+                model = Llama(**common_kwargs, flash_attn=True)
+            except (TypeError, ValueError, RuntimeError) as fa_err:
+                logger.debug("flash_attn=True 未启用 (%s)，回退标准注意力", fa_err)
+                model = Llama(**common_kwargs)
+
+            try:
+                from llama_cpp import LlamaRAMCache
+
+                # 64MB 内存前缀缓存：复用固定翻译指令前缀的 KV Cache，降低短句首字延迟
+                model.set_cache(LlamaRAMCache(capacity_bytes=64 * 1024 * 1024))
+            except Exception as cache_err:
+                logger.debug("初始化 LlamaRAMCache 跳过: %s", cache_err)
+            return model
 
         can_gpu = False
         try:
@@ -850,6 +868,39 @@ class Translator:
             self._status_message = "翻译引擎就绪 (CPU 降级)"
 
 
+    def _warmup_model(self):
+        """执行 1-token 轻量预热，提前完成 mmap 缺页与 GPU 计算管线编译。"""
+        if self._model is None:
+            return
+        try:
+            prompt = build_translation_prompt("en", "你好")
+            with self._infer_lock:
+                self._model.create_chat_completion(
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=1,
+                    temperature=0.0,
+                )
+            logger.info("翻译模型预热完成")
+        except Exception as exc:
+            logger.debug("翻译模型预热跳过: %s", exc)
+
+    def _count_tokens(self, text: str) -> int:
+        """优先使用模型原生 tokenizer 统计 token 数，不可用时回退保守估算。"""
+        if self._model is not None and hasattr(self._model, "tokenize"):
+            try:
+                return len(self._model.tokenize(text.encode("utf-8"), add_bos=False))
+            except Exception:
+                pass
+        return estimate_tokens(text)
+
+    def _compute_max_tokens(self, source_text: str, prompt: str) -> int:
+        """按剩余上下文与源文长度动态计算输出上限，防止短句发散或上下文溢出。"""
+        prompt_tokens = self._count_tokens(prompt)
+        source_tokens = self._count_tokens(source_text)
+        remaining_ctx = MODEL_N_CTX - prompt_tokens - SAFETY_MARGIN_TOKENS
+        proportional_cap = max(64, int(source_tokens * 3.0) + 32)
+        return max(64, min(OUTPUT_MAX_TOKENS, remaining_ctx, proportional_cap))
+
     def close(self):
         """Release the loaded llama.cpp model before application exit."""
         self.ready = False
@@ -860,17 +911,9 @@ class Translator:
     # ── 翻译 ──────────────────────────────────────────────
 
     def _complete(self, source_text: str, target_code: str) -> Optional[str]:
-        """单次调用模型完成一段文本的翻译，按剩余上下文动态分配输出上限。
-
-        max_tokens 不再写死：短文本沿用接近 384 的默认，长文分块可获得更大
-        输出空间，同时不会超过 n_ctx 导致上下文溢出。
-        """
+        """单次调用模型完成一段文本的翻译，按剩余上下文与源文长度动态分配输出上限。"""
         prompt = build_translation_prompt(target_code, source_text)
-        prompt_tokens = estimate_tokens(prompt)
-        max_tokens = max(
-            64,
-            min(OUTPUT_MAX_TOKENS, MODEL_N_CTX - prompt_tokens - SAFETY_MARGIN_TOKENS),
-        )
+        max_tokens = self._compute_max_tokens(source_text, prompt)
 
         with self._infer_lock:
             response = self._model.create_chat_completion(
@@ -938,7 +981,7 @@ class Translator:
                     target_code = "zh"
 
             # 构造翻译 prompt。长文先分块，避免上下文溢出报错与输出截断。
-            chunks, split = _split_long_text(text)
+            chunks, split = _split_long_text(text, token_counter=self._count_tokens)
             if split:
                 logger.info(f"翻译长文分块: chunks={len(chunks)}")
                 results = []
@@ -983,17 +1026,13 @@ class Translator:
             else:
                 target_code = "en" if self._is_chinese(text) else "zh"
 
-            chunks, split = _split_long_text(text)
+            chunks, split = _split_long_text(text, token_counter=self._count_tokens)
             with self._infer_lock:
                 for index, chunk in enumerate(chunks):
                     if split and index > 0:
                         yield "\n"
                     prompt = build_translation_prompt(target_code, chunk)
-                    prompt_tokens = estimate_tokens(prompt)
-                    max_tokens = max(
-                        64,
-                        min(OUTPUT_MAX_TOKENS, MODEL_N_CTX - prompt_tokens - SAFETY_MARGIN_TOKENS),
-                    )
+                    max_tokens = self._compute_max_tokens(chunk, prompt)
                     response_stream = self._model.create_chat_completion(
                         messages=[{"role": "user", "content": prompt}],
                         stream=True,

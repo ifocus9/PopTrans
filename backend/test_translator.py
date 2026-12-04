@@ -131,6 +131,42 @@ class TranslatorLanguageTests(unittest.TestCase):
                 cfg_file.write_text(json.dumps({"cpu_threads": True}), encoding="utf-8")
                 self.assertEqual(_read_cpu_threads(), 0)
 
+    def test_count_tokens_prefers_model_tokenizer_and_falls_back(self):
+        self.assertGreater(self.translator._count_tokens("你好世界"), 0)
+
+        class TokenizingModel(FakeModel):
+            def tokenize(self, data, add_bos=False):
+                return [1, 2]
+
+        self.translator._model = TokenizingModel()
+        self.assertEqual(self.translator._count_tokens("你好世界"), 2)
+
+    def test_compute_max_tokens_scales_with_source_length(self):
+        short_cap = self.translator._compute_max_tokens("hi", "Translate hi")
+        self.assertEqual(short_cap, 64)
+
+        class LongTokenModel(FakeModel):
+            def tokenize(self, data, add_bos=False):
+                return [0] * (len(data) // 4)
+
+        self.translator._model = LongTokenModel()
+        medium_cap = self.translator._compute_max_tokens("a" * 400, "p" * 480)
+        self.assertEqual(medium_cap, 332)
+
+        huge_cap = self.translator._compute_max_tokens("a" * 2000, "p" * 2400)
+        self.assertEqual(huge_cap, 768)
+
+    def test_warmup_model_runs_single_token_and_tolerates_errors(self):
+        self.translator._warmup_model()
+        self.assertEqual(len(self.translator._model.prompts), 1)
+
+        class BrokenModel:
+            def create_chat_completion(self, **kwargs):
+                raise RuntimeError("boom")
+
+        self.translator._model = BrokenModel()
+        self.translator._warmup_model()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@
 
 ## 🌟 核心特性
 
-- **🔒 完全离线 · 隐私优先**：后端基于 llama.cpp 在本地运行腾讯 Hy-MT2-1.8B 大模型，**无需联网**（模型下载一次后即纯离线），文本不出本机，杜绝隐私泄露。
+- **🔒 完全离线 · 隐私优先**：后端基于 llama.cpp 在本地运行腾讯 Hy-MT3-1.8B 大模型，**无需联网**（模型下载一次后即纯离线），文本不出本机，杜绝隐私泄露。
 - **⚡ 纯 CPU + 显卡 (GPU) 双加速**：既保证无独显电脑上的纯 CPU 稳定推理，亦支持 NVIDIA、AMD 及 Intel 核显/独显的 GPU 硬件加速；模型层全量卸载至显存后翻译提速 3~5 倍以上，且内置驱动/显存异常自动平滑降级至 CPU 的安全机制。
 - **✍️ 文本翻译工作台**：双击托盘图标或托盘菜单一键打开双卡片工作台，手动输入长文本即刻离线翻译，支持 `Ctrl+Enter` 快速翻译、实时字符统计、一键复制译文、关闭窗口自动清空重置。
 - **🚀 划词快捷翻译**：一键捕获选中文本（模拟 Ctrl+C，内置多次智能重试），并即刻在光标旁显示浮动翻译结果。
@@ -60,8 +60,8 @@
 ### 首次运行与自动下载
 
 1. 双击运行发行版中的 `PopTrans.exe`。
-2. **下载模型**：若本地无翻译模型，首次启动时会**自动联网下载** 腾讯 Hy-MT2-1.8B GGUF 模型 (约 1.13GB)。默认从 HuggingFace 官网 (`huggingface.co`) 下载，请确保网络可正常访问。
-3. 下载完成后，模型将保存在 `models/Hy-MT2-1.8B-GGUF/` 目录下，后续运行即为完全离线状态。
+2. **下载模型**：若本地无翻译模型，首次启动时会**自动联网下载** 腾讯 Hy-MT3-1.8B GGUF 模型 (约 1.26GB)。默认从 HuggingFace 官网 (`huggingface.co`) 下载，请确保网络可正常访问。
+3. 下载完成后，模型将保存在 `models/Hy-MT3-1.8B-GGUF/` 目录下，后续运行即为完全离线状态。
 
 ### 快捷操作
 
@@ -216,8 +216,8 @@ python -m pip install -r backend/requirements-build.txt
 
 构建过程**不会**联网下载翻译模型：
 
-- 若仓库根目录 `models/Hy-MT2-1.8B-GGUF/Hy-MT2-1.8B-Q4_K_M.gguf` 已存在，构建会将其链接/复制进 `dist-go/models/`，发布后即完全离线。
-- 若该模型不存在，构建脚本会跳过模型步骤，`dist-go/` 不含翻译模型。用户首次运行 `PopTrans.exe` 时会**自动联网下载**（约 1.13GB）并缓存到 `models/`，无需手动准备。
+- 若仓库根目录 `models/Hy-MT3-1.8B-GGUF/Hy-MT3-1.8B-Q4_K_M.gguf` 已存在，构建会将其链接/复制进 `dist-go/models/`，发布后即完全离线。
+- 若该模型不存在，构建脚本会跳过模型步骤，`dist-go/` 不含翻译模型。用户首次运行 `PopTrans.exe` 时会**自动联网下载**（约 1.26GB）并缓存到 `models/`，无需手动准备。
 
 #### 3.5 发布与运行
 
@@ -229,7 +229,7 @@ python -m pip install -r backend/requirements-build.txt
 - `models/` — AI 模型目录（翻译模型 + RapidOCR 模型）
 - `icon.ico` — 应用图标
 
-您也可以直接运行 `.\scripts\package_zip.bat`，脚本会自动读取 `CHANGELOG.md` 中最新的版本号，默认**排除 1.13GB 本地翻译大模型**，将核心程序（Go 宿主、UI 进程、AI 引擎及 RapidOCR）快速打包为仅约 120MB 的轻量发布包 `PopTrans-vX.Y.Z.zip`（若需带大模型的完整离线包，可执行 `.\scripts\package_zip.bat -IncludeModel`）。用户下载轻量包解压后首次运行会自动下载模型，非常适合极速分发与发布到 GitHub Releases。
+您也可以直接运行 `.\scripts\package_zip.bat`，脚本会自动读取 `CHANGELOG.md` 中最新的版本号，默认**排除 1.26GB 本地翻译大模型**，将核心程序（Go 宿主、UI 进程、AI 引擎及 RapidOCR）快速打包为仅约 120MB 的轻量发布包 `PopTrans-vX.Y.Z.zip`（若需带大模型的完整离线包，可执行 `.\scripts\package_zip.bat -IncludeModel`）。用户下载轻量包解压后首次运行会自动下载模型，非常适合极速分发与发布到 GitHub Releases。
 
 运行只需双击 `dist-go/PopTrans.exe`；系统需已安装 WebView2 Runtime。
 
@@ -247,7 +247,7 @@ PopTrans 基于 `llama.cpp` 底层推理引擎，支持利用显卡将整个大�
 | **CUDA 后端**<br>*(N卡高性能版)* | **NVIDIA 独立显卡专享**<br>(Maxwell / Pascal / Turing / Ampere / Ada Lovelace / Blackwell) | • **消费级**: GTX 10/16 系列、RTX 2060/3060/4060/4090/5090 等<br>• **专业/数据中心**: Tesla / Quadro / RTX A系列 / A100 / H100 等 | 针对 NVIDIA 架构深度优化，支持 Flash-Attention，在处理长文本或大批量连续翻译时具有更高的吞吐量与极低延迟。 |
 
 > **显存与硬件要求**：
-> - 本地大模型采用 4-bit 量化的腾讯 Hy-MT2-1.8B（`Hy-MT2-1.8B-Q4_K_M.gguf`），模型本体体积仅约 **1.13GB**。
+> - 本地大模型采用 4-bit 量化的腾讯 Hy-MT3-1.8B（`Hy-MT3-1.8B-Q4_K_M.gguf`），模型本体体积仅约 **1.26GB**。
 > - **显存或共享显存 ≥ 2GB** 即可实现模型全部网络层（`n_gpu_layers=-1`）完整卸载至 GPU。
 
 ---
@@ -318,7 +318,7 @@ PopTrans 基于 `llama.cpp` 底层推理引擎，支持利用显卡将整个大�
 3. **更换更高精度的翻译大模型**
    对于拥有 8GB / 16GB / 24GB 及以上显存的高端显卡，可在保证毫秒级推理速度的同时进一步追求顶级的翻译质量：
    - 将默认的 4-bit 量化模型替换为 **Q8_0 (8-bit)** 或 **FP16 (半精度浮点)** 的 GGUF 模型文件。
-   - 放置于 `models/Hy-MT2-1.8B-GGUF/` 目录，引擎会自动加载并全量放入高端显存中运算。
+   - 放置于 `models/Hy-MT3-1.8B-GGUF/` 目录，引擎会自动加载并全量放入高端显存中运算。
 
 ---
 

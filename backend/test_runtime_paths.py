@@ -11,8 +11,8 @@ class RuntimePathsTest(unittest.TestCase):
         self.assertEqual(application_dir(), project_root)
         self.assertEqual(settings_path(), project_root / "settings.json")
         self.assertEqual(
-            Path(model_path("Hy-MT2-1.8B-GGUF", "model.gguf")),
-            project_root / "models" / "Hy-MT2-1.8B-GGUF" / "model.gguf",
+            Path(model_path("Hy-MT3-1.8B-GGUF", "model.gguf")),
+            project_root / "models" / "Hy-MT3-1.8B-GGUF" / "model.gguf",
         )
 
 

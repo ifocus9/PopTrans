@@ -131,7 +131,7 @@ class ModelDownloadURLTests(unittest.TestCase):
         self.assertEqual(label, "自定义镜像源")
 
     def test_custom_direct_gguf_url_is_preserved(self):
-        direct = "https://cdn.example.com/models/custom-Hy-MT2.gguf"
+        direct = "https://cdn.example.com/models/custom-Hy-MT3.gguf"
         url, label = _resolve_model_url("custom", direct)
         self.assertEqual(url, direct)
         self.assertEqual(label, "自定义下载链接")

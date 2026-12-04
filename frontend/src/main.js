@@ -1233,7 +1233,7 @@ function renderSettingsViewHTML() {
           <div class="section-icon"><i data-lucide="download"></i></div>
           <div>
             <h2 id="downloadHeading">模型下载源</h2>
-            <p>首次下载 Hy-MT2 模型时的下载通道</p>
+            <p>首次下载 Hy-MT3 模型时的下载通道</p>
           </div>
         </div>
         <div class="theme-options" role="radiogroup" aria-labelledby="downloadHeading">

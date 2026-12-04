@@ -60,9 +60,9 @@ for %%F in (
   )
 )
 
-set MODEL_REL=models\Hy-MT2-1.8B-GGUF\Hy-MT2-1.8B-Q4_K_M.gguf
+set MODEL_REL=models\Hy-MT3-1.8B-GGUF\Hy-MT3-1.8B-Q4_K_M.gguf
 if exist "%ROOT%\%MODEL_REL%" if not exist "%ROOT%\dist-go\%MODEL_REL%" (
-  if not exist "%ROOT%\dist-go\models\Hy-MT2-1.8B-GGUF" mkdir "%ROOT%\dist-go\models\Hy-MT2-1.8B-GGUF"
+  if not exist "%ROOT%\dist-go\models\Hy-MT3-1.8B-GGUF" mkdir "%ROOT%\dist-go\models\Hy-MT3-1.8B-GGUF"
   mklink /H "%ROOT%\dist-go\%MODEL_REL%" "%ROOT%\%MODEL_REL%" >nul 2>nul
   if errorlevel 1 copy /Y "%ROOT%\%MODEL_REL%" "%ROOT%\dist-go\%MODEL_REL%" >nul
   if errorlevel 1 (

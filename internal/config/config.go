@@ -21,8 +21,8 @@ const (
 	ModelSourceModelScope  = "modelscope"
 	ModelSourceHuggingFace = "huggingface"
 	ModelSourceCustom      = "custom"
-	DefaultModelDirName    = "Hy-MT2-1.8B-GGUF"
-	DefaultModelFilename   = "Hy-MT2-1.8B-Q4_K_M.gguf"
+	DefaultModelDirName    = "Hy-MT3-1.8B-GGUF"
+	DefaultModelFilename   = "Hy-MT3-1.8B-Q4_K_M.gguf"
 )
 
 type Config struct {

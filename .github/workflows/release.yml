@@ -118,7 +118,7 @@ jobs:
           Copy-Item "build\bin\translate-ui.exe" "dist-go\translate-ui.exe" -Force
           Copy-Item "dist-ai\ai_engine.exe" "dist-go\ai_engine.exe" -Force
           Copy-Item "assets\icon.ico" "dist-go\icon.ico" -Force
-          if (-not (Test-Path "dist-go\models\Hy-MT2-1.8B-GGUF")) { New-Item -ItemType Directory -Path "dist-go\models\Hy-MT2-1.8B-GGUF" -Force }
+          if (-not (Test-Path "dist-go\models\Hy-MT3-1.8B-GGUF")) { New-Item -ItemType Directory -Path "dist-go\models\Hy-MT3-1.8B-GGUF" -Force }
           
           # 创建准备提交给 SignPath 签名的目录
           New-Item -ItemType Directory -Path "binaries-to-sign" -Force
