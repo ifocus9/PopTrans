@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,23 +21,27 @@ import (
 
 	"translate-plugin/internal/backend"
 	"translate-plugin/internal/config"
+	"translate-plugin/internal/history"
 	win "translate-plugin/internal/platform/windows"
+	"translate-plugin/internal/textnorm"
 	"translate-plugin/internal/uidaemon"
 )
 
 const (
-	eventUIState      = "ui:state"
-	MainDefaultWidth  = 480
-	MainDefaultHeight = 660
-	MainMinWidth      = 400
-	MainMinHeight     = 500
-	maxOCRImageBytes  = 10 << 20
+	eventUIState        = "ui:state"
+	eventTranslateChunk = "translate:chunk"
+	MainDefaultWidth    = 480
+	MainDefaultHeight   = 660
+	MainMinWidth        = 400
+	MainMinHeight       = 500
+	maxOCRImageBytes    = 10 << 20
 )
 
 type App struct {
-	ctx        context.Context
-	baseDir    string
-	supervisor *backend.Supervisor
+	ctx          context.Context
+	baseDir      string
+	supervisor   *backend.Supervisor
+	historyStore *history.Store
 
 	daemonMode    bool
 	callbackURL   string
@@ -47,6 +55,7 @@ type App struct {
 	mode           string
 	visible        bool
 	settingsOpen   bool
+	resultPinned   bool
 	result         ResultView
 	ready          bool
 	startupLoading bool
@@ -74,6 +83,7 @@ type UIState struct {
 	StartupError   string         `json:"startup_error"`
 	SettingsOpen   bool           `json:"settings_open"`
 	Visible        bool           `json:"visible"`
+	Pinned         bool           `json:"pinned,omitempty"`
 }
 
 type TranslateResult struct {
@@ -82,17 +92,46 @@ type TranslateResult struct {
 	ElapsedMS int64  `json:"elapsed_ms"`
 }
 
+type TranslateChunkEvent struct {
+	RequestID string `json:"request_id"`
+	Delta     string `json:"delta"`
+	FullText  string `json:"full_text"`
+}
+
 type OCRResult struct {
 	Text      string `json:"text"`
 	ElapsedMS int64  `json:"elapsed_ms"`
 }
 
+// LocalModelInfo describes a discovered .gguf file under models/.
+type LocalModelInfo struct {
+	ID        string `json:"id"`
+	RelPath   string `json:"rel_path"`
+	Filename  string `json:"filename"`
+	SizeBytes int64  `json:"size_bytes"`
+	IsDefault bool   `json:"is_default"`
+}
+
+// APITestResult summarizes a live connectivity test against the local OpenAI API.
+type APITestResult struct {
+	OK          bool     `json:"ok"`
+	LatencyMS   int64    `json:"latency_ms"`
+	ActiveModel string   `json:"active_model"`
+	Models      []string `json:"models"`
+	Device      string   `json:"device"`
+	Error       string   `json:"error,omitempty"`
+}
+
 type ResultView struct {
-	Source    string `json:"source"`
-	Result    string `json:"result"`
-	Error     string `json:"error"`
-	Loading   bool   `json:"loading"`
-	ElapsedMS int64  `json:"elapsed_ms,omitempty"`
+	Source      string `json:"source"`
+	Result      string `json:"result"`
+	Error       string `json:"error"`
+	Loading     bool   `json:"loading"`
+	Streaming   bool   `json:"streaming,omitempty"`
+	TargetLang  string `json:"target_lang,omitempty"`
+	ElapsedMS   int64  `json:"elapsed_ms,omitempty"`
+	Watching    bool   `json:"watching,omitempty"`
+	WatchPaused bool   `json:"watch_paused,omitempty"`
 }
 
 // LaunchOptions configures translate-ui without passing secrets on the command line.
@@ -153,6 +192,7 @@ func NewApp(baseDir string, launch LaunchOptions) *App {
 		client:        client,
 		clientBaseURL: baseURL,
 		supervisor:    backend.NewSupervisor(baseDir, client),
+		historyStore:  history.NewStore(baseDir),
 		daemonMode:    launch.Daemon,
 		mode:          mode,
 		visible:       launch.Visible,
@@ -415,6 +455,42 @@ func positionResultWindow(ctx context.Context) {
 	runtime.WindowSetAlwaysOnTop(ctx, true)
 }
 
+func positionWatchWindow(ctx context.Context, rect uidaemon.WatchRect) {
+	const (
+		windowWidth  = int32(425)
+		windowHeight = int32(260)
+		gap          = int32(14)
+		screenMargin = int32(12)
+	)
+
+	center := win.Point{
+		X: (rect.Left + rect.Right) / 2,
+		Y: (rect.Top + rect.Bottom) / 2,
+	}
+	workArea := win.WorkAreaForPoint(center)
+
+	x := rect.Left
+	if x+windowWidth > workArea.Right-screenMargin {
+		x = workArea.Right - screenMargin - windowWidth
+	}
+	if x < workArea.Left+screenMargin {
+		x = workArea.Left + screenMargin
+	}
+
+	y := rect.Bottom + gap
+	if y+windowHeight > workArea.Bottom-screenMargin {
+		y = rect.Top - windowHeight - gap
+	}
+	if y < workArea.Top+screenMargin {
+		y = workArea.Top + screenMargin
+	}
+
+	winX, winY := runtime.WindowGetPosition(ctx)
+	winArea := win.WorkAreaForPoint(win.Point{X: int32(winX), Y: int32(winY)})
+	runtime.WindowSetPosition(ctx, int(x-winArea.Left), int(y-winArea.Top))
+	runtime.WindowSetAlwaysOnTop(ctx, true)
+}
+
 func (a *App) captureMainWindowSize() {
 	if a.ctx == nil {
 		return
@@ -484,6 +560,7 @@ func (a *App) State() (UIState, error) {
 	state.StartupError = a.startupError
 	state.SettingsOpen = a.settingsOpen
 	state.Visible = a.visible
+	state.Pinned = a.resultPinned
 	a.mu.Unlock()
 	if mode == "settings" || mode == "translate" || state.StartupLoading {
 		healthCtx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
@@ -537,7 +614,7 @@ func (a *App) Translate(text string) (TranslateResult, error) {
 	defer cancel()
 
 	startedAt := time.Now()
-	result, err := a.backendClient().Translate(ctx, text)
+	result, err := a.backendClient().TranslateWithLang(ctx, text, "")
 	if err != nil {
 		if a.daemonMode {
 			var opErr *net.OpError
@@ -553,6 +630,240 @@ func (a *App) Translate(text string) (TranslateResult, error) {
 		Result:    strings.TrimSpace(result),
 		ElapsedMS: time.Since(startedAt).Milliseconds(),
 	}, nil
+}
+
+// TranslateStream streams translation deltas to the renderer via the
+// "translate:chunk" Wails event and returns the final result on completion.
+func (a *App) TranslateStream(requestID string, text string, targetLang string) (TranslateResult, error) {
+	return a.TranslateStreamWithOptions(requestID, text, targetLang, "")
+}
+
+// TranslateStreamWithOptions streams translation deltas applying the configured
+// glossary and optional style preset, and records history when enabled.
+func (a *App) TranslateStreamWithOptions(requestID string, text string, targetLang string, style string) (TranslateResult, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return TranslateResult{}, nil
+	}
+	cfg, err := config.Load(a.baseDir)
+	if err != nil {
+		cfg = config.Default
+	}
+	normalizedLang := config.NormalizeTargetLang(targetLang)
+	effectiveStyle := cfg.TranslationStyle
+	if strings.TrimSpace(style) != "" {
+		effectiveStyle = config.NormalizeTranslationStyle(style)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	startedAt := time.Now()
+	var full strings.Builder
+	opts := backend.TranslateOptions{
+		TargetLang: normalizedLang,
+		Style:      effectiveStyle,
+		Glossary:   cfg.Glossary,
+	}
+	result, err := a.backendClient().TranslateStreamWithOptions(ctx, text, opts, func(delta string) {
+		full.WriteString(delta)
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, eventTranslateChunk, TranslateChunkEvent{
+				RequestID: requestID,
+				Delta:     delta,
+				FullText:  full.String(),
+			})
+		}
+	})
+	if err != nil {
+		if a.daemonMode {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) {
+				a.ensureStartupMonitor()
+				a.notifyWakeBackend()
+			}
+		}
+		return TranslateResult{}, err
+	}
+	trimmed := strings.TrimSpace(result)
+	if cfg.HistoryEnabled && a.historyStore != nil && trimmed != "" {
+		if _, histErr := a.historyStore.Add(history.Entry{
+			Source:     text,
+			Result:     trimmed,
+			TargetLang: normalizedLang,
+			Style:      effectiveStyle,
+			Origin:     "workbench",
+		}); histErr != nil {
+			log.Printf("record workbench history failed: %v", histErr)
+		}
+	}
+	return TranslateResult{
+		Source:    text,
+		Result:    trimmed,
+		ElapsedMS: time.Since(startedAt).Milliseconds(),
+	}, nil
+}
+
+// ListHistory returns matching local translation history entries (newest first).
+func (a *App) ListHistory(query string, starredOnly bool, limit int) ([]history.Entry, error) {
+	if a.historyStore == nil {
+		return []history.Entry{}, nil
+	}
+	return a.historyStore.List(query, starredOnly, limit)
+}
+
+// ToggleHistoryStar flips the favorite status of a history record.
+func (a *App) ToggleHistoryStar(id string) (bool, error) {
+	if a.historyStore == nil {
+		return false, errors.New("history store unavailable")
+	}
+	return a.historyStore.ToggleStar(id)
+}
+
+// DeleteHistory deletes a single history record by ID.
+func (a *App) DeleteHistory(id string) error {
+	if a.historyStore == nil {
+		return nil
+	}
+	return a.historyStore.Delete(id)
+}
+
+// ClearHistory removes history records, preserving starred entries when keepStarred is true.
+func (a *App) ClearHistory(keepStarred bool) error {
+	if a.historyStore == nil {
+		return nil
+	}
+	return a.historyStore.Clear(keepStarred)
+}
+
+// ListLocalModels scans models/ recursively for non-empty .gguf model files.
+func (a *App) ListLocalModels() ([]LocalModelInfo, error) {
+	modelsDir := filepath.Join(a.baseDir, "models")
+	results := make([]LocalModelInfo, 0)
+	if info, err := os.Stat(modelsDir); err != nil || !info.IsDir() {
+		return results, nil
+	}
+
+	err := filepath.WalkDir(modelsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".gguf") {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() <= 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(modelsDir, path)
+		if err != nil {
+			return nil
+		}
+		relPosix := filepath.ToSlash(rel)
+		isDefault := strings.EqualFold(name, config.DefaultModelFilename)
+		id := strings.TrimSuffix(name, filepath.Ext(name))
+		if isDefault {
+			id = "hy-mt3-1.8b"
+		}
+		results = append(results, LocalModelInfo{
+			ID:        id,
+			RelPath:   relPosix,
+			Filename:  name,
+			SizeBytes: info.Size(),
+			IsDefault: isDefault,
+		})
+		return nil
+	})
+	if err != nil {
+		return results, err
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].IsDefault != results[j].IsDefault {
+			return results[i].IsDefault
+		}
+		return strings.ToLower(results[i].RelPath) < strings.ToLower(results[j].RelPath)
+	})
+	return results, nil
+}
+
+// TestLocalAPI checks /health and /v1/models connectivity and returns latency & status.
+func (a *App) TestLocalAPI() (APITestResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := a.backendClient()
+	startedAt := time.Now()
+	health, err := client.Health(ctx)
+	if err != nil {
+		return APITestResult{
+			OK:    false,
+			Error: err.Error(),
+		}, nil
+	}
+	models, err := client.ListModels(ctx)
+	if err != nil {
+		return APITestResult{
+			OK:    false,
+			Error: err.Error(),
+		}, nil
+	}
+	device := "cpu"
+	if health.DeviceInfo != nil {
+		if actual, ok := health.DeviceInfo["actual"].(string); ok && actual != "" {
+			device = actual
+		}
+	}
+	activeModel := health.ActiveModel
+	if activeModel == "" && len(models) > 0 {
+		activeModel = models[0]
+	}
+	return APITestResult{
+		OK:          true,
+		LatencyMS:   time.Since(startedAt).Milliseconds(),
+		ActiveModel: activeModel,
+		Models:      models,
+		Device:      device,
+	}, nil
+}
+
+// OpenModelsDir creates the models/ directory if needed and opens it in Windows Explorer.
+func (a *App) OpenModelsDir() error {
+	modelsDir := filepath.Join(a.baseDir, "models")
+	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
+		return err
+	}
+	return exec.Command("explorer", modelsDir).Start()
+}
+
+// SetResultPinned locks or unlocks the result popup against click-outside auto-hide.
+func (a *App) SetResultPinned(pinned bool) bool {
+	a.mu.Lock()
+	a.resultPinned = pinned
+	a.mu.Unlock()
+	return pinned
+}
+
+// WatchControl forwards real-time OCR watch commands ("stop", "toggle-pause",
+// or "reselect") to the host process.
+func (a *App) WatchControl(action string) error {
+	switch action {
+	case "stop", "toggle-pause", "reselect":
+	default:
+		return errors.New("invalid watch action")
+	}
+	if a.notify == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return a.notify.WatchAction(ctx, action)
+}
+
+// MergeLineBreaks merges PDF/OCR hard line breaks while keeping paragraphs and lists intact.
+func (a *App) MergeLineBreaks(text string) string {
+	return textnorm.MergeLineBreaks(text)
 }
 
 // OCRImage decodes a base64 image payload (or data URL), validates its format
@@ -688,10 +999,15 @@ func (a *App) monitorClickOutside(ctx context.Context) {
 			a.mu.Lock()
 			visible := a.visible
 			isResult := a.mode == "result"
+			pinned := a.resultPinned
 			a.mu.Unlock()
 
 			if !visible || !isResult {
 				return
+			}
+			if pinned {
+				buttonWasUp = !win.IsMouseButtonDown()
+				continue
 			}
 
 			mouseDown := win.IsMouseButtonDown()
@@ -799,6 +1115,7 @@ func (a *App) ShowResult(payload uidaemon.ResultPayload) error {
 	a.mu.Lock()
 	wasVisibleResult := a.visible && a.mode == "result"
 	wasVisibleMain := a.visible && (a.mode == "settings" || a.mode == "translate")
+	prevWatching := a.result.Watching
 	a.mu.Unlock()
 
 	if wasVisibleMain {
@@ -808,38 +1125,55 @@ func (a *App) ShowResult(payload uidaemon.ResultPayload) error {
 	a.mu.Lock()
 	a.mode = "result"
 	a.visible = true
+	if !wasVisibleResult {
+		a.resultPinned = false
+	}
+	if payload.Watching {
+		a.resultPinned = true
+	}
 	// Result can temporarily replace settings view; keep settingsOpen sticky so
 	// host continues suspending hotkeys until settings are explicitly closed.
 	a.result = ResultView{
-		Source:    payload.Source,
-		Result:    payload.Result,
-		Error:     payload.Error,
-		Loading:   payload.Loading,
-		ElapsedMS: payload.ElapsedMS,
+		Source:      payload.Source,
+		Result:      payload.Result,
+		Error:       payload.Error,
+		Loading:     payload.Loading,
+		Streaming:   payload.Streaming,
+		TargetLang:  payload.TargetLang,
+		ElapsedMS:   payload.ElapsedMS,
+		Watching:    payload.Watching,
+		WatchPaused: payload.WatchPaused,
 	}
 	a.cancelIdleExitLocked()
 	a.mu.Unlock()
 
-	// Only place the popup on first show. Subsequent loading/result updates must
-	// not chase the cursor or reset size, which causes a visible jump.
+	// Only place the popup and start the click-outside monitor on first show.
+	// Subsequent loading/streaming/result updates must not chase the cursor,
+	// reset size, or reset the click-outside debounce timer.
 	if !wasVisibleResult {
 		if runtime.WindowIsMaximised(a.ctx) {
 			runtime.WindowUnmaximise(a.ctx)
 		}
 		runtime.WindowSetMinSize(a.ctx, 320, 140)
 		runtime.WindowSetMaxSize(a.ctx, 0, 0)
-		positionResultWindow(a.ctx)
+		if payload.Watching && payload.WatchRect != nil {
+			positionWatchWindow(a.ctx, *payload.WatchRect)
+		} else {
+			positionResultWindow(a.ctx)
+		}
 		runtime.WindowSetSize(a.ctx, 425, 300)
 		runtime.WindowUnminimise(a.ctx)
 		hwnd := win.FindWindowByTitle("选中翻译")
 		if hwnd != 0 {
 			win.ForceForegroundWindow(hwnd)
 		}
+		a.startClickOutsideMonitor()
+	} else if payload.Watching && !prevWatching && payload.WatchRect != nil {
+		positionWatchWindow(a.ctx, *payload.WatchRect)
 	}
 	// Let the renderer show the window after DOM and icons have been committed;
 	// otherwise the acrylic shell can appear a frame before the actual content.
 	a.emitState()
-	a.startClickOutsideMonitor()
 	return nil
 }
 
@@ -848,11 +1182,26 @@ func (a *App) Hide() error {
 	a.stopClickOutsideMonitor()
 
 	if a.ctx == nil {
+		a.mu.Lock()
+		wasWatching := a.mode == "result" && a.result.Watching
+		a.resultPinned = false
+		if wasWatching {
+			a.result = ResultView{}
+		}
+		a.mu.Unlock()
+		if wasWatching && a.notify != nil {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = a.notify.WatchAction(ctx, "stop")
+			}()
+		}
 		return nil
 	}
 
 	a.mu.Lock()
 	wasSettings := a.settingsOpen || a.mode == "settings" || a.mode == "translate"
+	wasWatching := a.mode == "result" && a.result.Watching
 	prevMode := a.mode
 	a.mu.Unlock()
 
@@ -863,6 +1212,7 @@ func (a *App) Hide() error {
 	a.mu.Lock()
 	a.visible = false
 	a.settingsOpen = false
+	a.resultPinned = false
 	if a.mode == "result" {
 		a.result = ResultView{}
 	}
@@ -871,6 +1221,13 @@ func (a *App) Hide() error {
 
 	runtime.WindowHide(a.ctx)
 	a.scheduleIdleExit()
+	if wasWatching && a.notify != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = a.notify.WatchAction(ctx, "stop")
+		}()
+	}
 	if wasSettings {
 		a.notifyHidden()
 	}
