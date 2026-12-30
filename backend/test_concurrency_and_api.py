@@ -187,6 +187,118 @@ class APIServerUploadTests(unittest.TestCase):
         )
         self.assertEqual(resp_big.status_code, 413)
 
+    def test_chat_completions_validates_style_and_forwards_glossary(self):
+        orig_ready = api_server.translator_engine.ready
+        orig_translate = api_server.translator_engine.translate
+        captured = {}
+
+        def fake_translate(text, target_lang=None, style=None, glossary=None):
+            captured["text"] = text
+            captured["target_lang"] = target_lang
+            captured["style"] = style
+            captured["glossary"] = glossary
+            return "translated", None
+
+        api_server.translator_engine.ready = True
+        api_server.translator_engine.translate = fake_translate
+        try:
+            bad_resp = self.client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "style": "invalid_style",
+                },
+            )
+            self.assertEqual(bad_resp.status_code, 400)
+
+            ok_resp = self.client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "Use PopTrans"}],
+                    "target_lang": "zh",
+                    "style": "technical",
+                    "glossary": [{"source": "PopTrans", "target": "PopTrans 工具"}],
+                },
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json()["choices"][0]["message"]["content"], "translated")
+            self.assertEqual(captured["style"], "technical")
+            self.assertEqual(captured["glossary"], [{"source": "PopTrans", "target": "PopTrans 工具"}])
+        finally:
+            api_server.translator_engine.ready = orig_ready
+            api_server.translator_engine.translate = orig_translate
+
+    def test_openai_models_fields_and_cors_allowlist(self):
+        resp_models = self.client.get("/v1/models")
+        self.assertEqual(resp_models.status_code, 200)
+        models_body = resp_models.json()
+        self.assertEqual(models_body["object"], "list")
+        self.assertTrue(any(m["id"] == api_server.translator_engine.active_model_id for m in models_body["data"]))
+
+        # Standard OpenAI fields on non-stream and stream chat completions
+        orig_ready = api_server.translator_engine.ready
+        orig_translate = api_server.translator_engine.translate
+        orig_stream = api_server.translator_engine.chat_completion_stream
+        api_server.translator_engine.ready = True
+        api_server.translator_engine.translate = lambda *args, **kwargs: ("hello", None)
+        api_server.translator_engine.chat_completion_stream = lambda *args, **kwargs: iter(["hi", "!"])
+        try:
+            r = self.client.post(
+                "/v1/chat/completions",
+                json={"model": "any-id", "messages": [{"role": "user", "content": "你好"}]},
+            )
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            self.assertTrue(body["id"].startswith("chatcmpl-"))
+            self.assertEqual(body["object"], "chat.completion")
+            self.assertIsInstance(body["created"], int)
+            self.assertEqual(body["model"], api_server.translator_engine.active_model_id)
+            self.assertEqual(body["choices"][0]["index"], 0)
+            self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+
+            rs = self.client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "你好"}], "stream": True},
+            )
+            self.assertEqual(rs.status_code, 200)
+            text = rs.text
+            self.assertIn('"object": "chat.completion.chunk"', text)
+            self.assertIn('"finish_reason": "stop"', text)
+            self.assertIn("data: [DONE]", text)
+        finally:
+            api_server.translator_engine.ready = orig_ready
+            api_server.translator_engine.translate = orig_translate
+            api_server.translator_engine.chat_completion_stream = orig_stream
+
+        # CORS preflight: allow browser extensions and loopback, reject external sites
+        ext_preflight = self.client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "chrome-extension://abcdefghijklmnop",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type, Authorization",
+            },
+        )
+        self.assertEqual(ext_preflight.headers.get("access-control-allow-origin"), "chrome-extension://abcdefghijklmnop")
+
+        local_preflight = self.client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://127.0.0.1:5173",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        self.assertEqual(local_preflight.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173")
+
+        evil_preflight = self.client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "https://evil.example.com",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        self.assertIsNone(evil_preflight.headers.get("access-control-allow-origin"))
+
 
 if __name__ == "__main__":
     unittest.main()

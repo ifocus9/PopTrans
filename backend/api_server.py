@@ -1,10 +1,13 @@
 import io
 import json
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
 from PIL import Image, UnidentifiedImageError
@@ -12,7 +15,12 @@ from PIL import Image, UnidentifiedImageError
 from backend.ocr_service import OCRService
 from backend.runtime_paths import log_path, settings_path
 from backend.server_config import server_port
-from backend.translator import Translator, normalize_target_language
+from backend.translator import (
+    Translator,
+    discover_local_models,
+    normalize_target_language,
+    normalize_translation_style,
+)
 
 
 def configure_logging():
@@ -66,6 +74,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Translate API", lifespan=lifespan)
 
+# Allow only local loopback origins and browser extensions (e.g. Immersive Translate).
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|(chrome|moz|edge)-extension://.+)$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+)
+
 @app.get("/health")
 def health_check():
     """检查模型是否准备就绪"""
@@ -73,9 +90,38 @@ def health_check():
         "status": "ok",
         "translator_ready": translator_engine.ready,
         "translator_status": translator_engine.status,
+        "active_model": translator_engine.active_model_id,
+        "active_model_path": translator_engine.active_model_relpath,
         "device_info": translator_engine.device_info,
         "ocr_loaded": ocr_engine.is_loaded(),
     }
+
+
+@app.get("/v1/models")
+def list_models():
+    """OpenAI 兼容的本地模型列表接口"""
+    created_ts = int(time.time())
+    seen = set()
+    data = []
+
+    def add_model(model_id: str):
+        if not model_id or model_id in seen:
+            return
+        seen.add(model_id)
+        data.append(
+            {
+                "id": model_id,
+                "object": "model",
+                "created": created_ts,
+                "owned_by": "poptrans-local",
+            }
+        )
+
+    add_model(translator_engine.active_model_id)
+    for item in discover_local_models():
+        add_model(item.get("id", ""))
+
+    return {"object": "list", "data": data}
 
 MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
 
@@ -178,10 +224,17 @@ class ChatMessage(BaseModel):
     role: str
     content: str
 
+class GlossaryItem(BaseModel):
+    source: str
+    target: str
+
 class ChatCompletionRequest(BaseModel):
+    model: Optional[str] = None
     messages: List[ChatMessage]
     stream: Optional[bool] = False
     target_lang: Optional[str] = None
+    style: Optional[str] = None
+    glossary: Optional[List[GlossaryItem]] = None
 
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatCompletionRequest):
@@ -199,8 +252,19 @@ def chat_completions(req: ChatCompletionRequest):
 
     try:
         normalize_target_language(req.target_lang)
+        normalize_translation_style(req.style)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
+
+    glossary_items = (
+        [{"source": item.source, "target": item.target} for item in req.glossary]
+        if req.glossary
+        else None
+    )
+
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created_ts = int(time.time())
+    model_name = translator_engine.active_model_id
 
     if req.stream:
         # 如果需要流式输出，调用 translator_engine 新增的流式方法
@@ -208,34 +272,71 @@ def chat_completions(req: ChatCompletionRequest):
             generator = translator_engine.chat_completion_stream(
                 user_msg,
                 req.target_lang,
+                style=req.style,
+                glossary=glossary_items,
             )
-            
+
             def stream_openai_format():
                 for chunk in generator:
                     data = {
-                        "choices": [{"delta": {"content": chunk}}]
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": chunk},
+                                "finish_reason": None,
+                            }
+                        ],
                     }
                     yield f"data: {json.dumps(data)}\n\n"
+                stop_data = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(stop_data)}\n\n"
                 yield "data: [DONE]\n\n"
-                
+
             return StreamingResponse(stream_openai_format(), media_type="text/event-stream")
         else:
             raise HTTPException(status_code=501, detail="Streaming not implemented in translator")
     else:
         # 普通翻译
-        result, error = translator_engine.translate(user_msg, req.target_lang)
+        result, error = translator_engine.translate(
+            user_msg,
+            req.target_lang,
+            style=req.style,
+            glossary=glossary_items,
+        )
         if error:
             raise HTTPException(status_code=500, detail=error)
-            
+
         return {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created_ts,
+            "model": model_name,
             "choices": [
                 {
+                    "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": result
-                    }
+                        "content": result,
+                    },
+                    "finish_reason": "stop",
                 }
-            ]
+            ],
         }
 
 def main():

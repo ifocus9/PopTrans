@@ -28,11 +28,109 @@ logger = logging.getLogger(__name__)
 MODEL_ID = "tencent/Hy-MT3-1.8B-GGUF"
 MODELSCOPE_MODEL_ID = "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF"
 MODEL_FILENAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
+DEFAULT_MODEL_ID_ALIAS = "hy-mt3-1.8b"
 
 _BASE_DIR = os.fspath(application_dir())
 
 MODEL_DIR = os.path.join(_BASE_DIR, "models", "Hy-MT3-1.8B-GGUF")
 MODEL_PATH = os.path.join(MODEL_DIR, MODEL_FILENAME)
+
+
+def _models_root_dir() -> str:
+    return os.path.join(os.fspath(application_dir()), "models")
+
+
+def normalize_active_model_relpath(raw: Optional[str]) -> str:
+    """Normalize a relative .gguf path inside models/; reject traversal or absolute paths."""
+    value = str(raw or "").strip().replace("\\", "/")
+    if not value:
+        return ""
+    if value.startswith("/") or os.path.isabs(value) or ":" in value:
+        return ""
+    if not value.lower().endswith(".gguf"):
+        return ""
+    parts = [p for p in value.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def model_id_from_path(path: str) -> str:
+    """Return 'hy-mt3-1.8b' for the default GGUF file, or the filename stem otherwise."""
+    name = os.path.basename(path or "")
+    if name.lower() == MODEL_FILENAME.lower():
+        return DEFAULT_MODEL_ID_ALIAS
+    return os.path.splitext(name)[0] or DEFAULT_MODEL_ID_ALIAS
+
+
+def _read_active_model_relpath() -> str:
+    try:
+        cfg_file = settings_path()
+        if not os.path.exists(cfg_file):
+            return ""
+        with open(cfg_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return ""
+        return normalize_active_model_relpath(data.get("active_model_path"))
+    except Exception:
+        return ""
+
+
+def discover_local_models(models_dir: Optional[str] = None) -> list:
+    """Scan models/ recursively for non-empty .gguf files, default model first."""
+    root = models_dir or _models_root_dir()
+    if not root or not os.path.isdir(root):
+        return []
+    found = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            lower = name.lower()
+            if not lower.endswith(".gguf"):
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                if not os.path.isfile(full):
+                    continue
+                size = os.path.getsize(full)
+                if size <= 0:
+                    continue
+            except OSError:
+                continue
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            found.append(
+                {
+                    "id": model_id_from_path(full),
+                    "rel_path": rel,
+                    "filename": name,
+                    "size_bytes": size,
+                }
+            )
+    found.sort(
+        key=lambda item: (
+            0 if item["filename"].lower() == MODEL_FILENAME.lower() else 1,
+            item["rel_path"].lower(),
+        )
+    )
+    return found
+
+
+def _resolve_active_model_path() -> Tuple[str, str, bool]:
+    """Resolve (abs_path, rel_path, is_custom) safely inside models/."""
+    default_rel = f"Hy-MT3-1.8B-GGUF/{MODEL_FILENAME}"
+    rel = _read_active_model_relpath()
+    if rel:
+        root_real = os.path.realpath(_models_root_dir())
+        candidate = os.path.realpath(os.path.join(root_real, *rel.split("/")))
+        try:
+            in_root = os.path.commonpath([root_real, candidate]) == root_real
+        except ValueError:
+            in_root = False
+        if in_root and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            is_custom = os.path.basename(candidate).lower() != MODEL_FILENAME.lower()
+            return candidate, rel, is_custom
+        logger.warning("配置的自定义模型无效或不存在 (%s)，回退默认模型", rel)
+    return MODEL_PATH, default_rel, False
 
 MODEL_SOURCE_MODELSCOPE = "modelscope"
 MODEL_SOURCE_HUGGINGFACE = "huggingface"
@@ -331,12 +429,124 @@ PROMPT_TEMPLATE = (
     "{source_text}"
 )
 
+TRANSLATION_STYLES = {
+    "default": "",
+    "academic": "in a formal academic style",
+    "technical": "in a technical documentation style, keeping code identifiers and technical terms intact",
+    "concise": "in a concise, natural way",
+}
 
-def build_translation_prompt(target_lang: str, source_text: str) -> str:
-    """Build the official Hy-MT3 default-translation instruction."""
-    return PROMPT_TEMPLATE.format(
-        target_lang=LANG_NAMES_EN[target_lang],
-        source_text=source_text,
+TRANSLATION_STYLES_ZH = {
+    "default": "",
+    "academic": "以正式学术风格",
+    "technical": "以技术文档风格（保留代码与专业术语）",
+    "concise": "以简洁自然的风格",
+}
+
+MAX_GLOSSARY_ENTRIES = 200
+MAX_GLOSSARY_FIELD_LEN = 120
+MAX_MATCHED_GLOSSARY = 24
+
+
+def normalize_translation_style(style: Optional[str]) -> str:
+    """Return a supported translation style key, defaulting to 'default'."""
+    if style is None:
+        return "default"
+    value = str(style).strip().lower()
+    if not value:
+        return "default"
+    if value in TRANSLATION_STYLES:
+        return value
+    supported = ", ".join(TRANSLATION_STYLES)
+    raise ValueError(f"不支持的翻译风格: {value}，支持的风格: {supported}")
+
+
+def normalize_glossary(glossary: Optional[list]) -> Tuple[Tuple[str, str], ...]:
+    """Normalize glossary entries into an immutable deduplicated tuple."""
+    if not glossary:
+        return ()
+    seen = set()
+    normalized = []
+    for item in glossary:
+        src = ""
+        tgt = ""
+        if isinstance(item, dict):
+            src = str(item.get("source") or "").strip()
+            tgt = str(item.get("target") or "").strip()
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            src = str(item[0] or "").strip()
+            tgt = str(item[1] or "").strip()
+        else:
+            src = str(getattr(item, "source", "") or "").strip()
+            tgt = str(getattr(item, "target", "") or "").strip()
+        if not src or not tgt:
+            continue
+        src = src[:MAX_GLOSSARY_FIELD_LEN]
+        tgt = tgt[:MAX_GLOSSARY_FIELD_LEN]
+        key = src.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append((src, tgt))
+        if len(normalized) >= MAX_GLOSSARY_ENTRIES:
+            break
+    return tuple(normalized)
+
+
+def filter_glossary_for_text(
+    source_text: str,
+    glossary: Tuple[Tuple[str, str], ...],
+) -> Tuple[Tuple[str, str], ...]:
+    """Keep only glossary terms that actually appear in source_text."""
+    if not source_text or not glossary:
+        return ()
+    text_lower = source_text.lower()
+    matched = []
+    for src, tgt in glossary:
+        if src.lower() in text_lower:
+            matched.append((src, tgt))
+            if len(matched) >= MAX_MATCHED_GLOSSARY:
+                break
+    return tuple(matched)
+
+
+def build_translation_prompt(
+    target_lang: str,
+    source_text: str,
+    style: str = "default",
+    glossary: Tuple[Tuple[str, str], ...] = (),
+) -> str:
+    """Build Hy-MT3 prompt using official terminology format and inline style clauses."""
+    normalized_style = style if style in TRANSLATION_STYLES else "default"
+
+    if glossary:
+        glossary_lines = "\n".join(f"{src} 翻译成{tgt}" for src, tgt in glossary)
+        style_zh = TRANSLATION_STYLES_ZH[normalized_style]
+        return (
+            f"参考下面的翻译：\n"
+            f"{glossary_lines}\n"
+            f"将以下文本{style_zh}翻译为{LANG_NAMES[target_lang]}，注意只需要输出翻译后的结果，不要额外解释：\n\n"
+            f"{source_text}"
+        )
+
+    if normalized_style == "default":
+        return PROMPT_TEMPLATE.format(
+            target_lang=LANG_NAMES_EN[target_lang],
+            source_text=source_text,
+        )
+
+    if normalized_style == "concise":
+        return (
+            f"Translate the following text into concise, natural {LANG_NAMES_EN[target_lang]}. "
+            "Note that you should only output the translated result without any additional explanation:\n\n"
+            f"{source_text}"
+        )
+
+    style_clause = TRANSLATION_STYLES[normalized_style]
+    return (
+        f"Translate the following text into {LANG_NAMES_EN[target_lang]} {style_clause}. "
+        "Note that you should only output the translated result without any additional explanation:\n\n"
+        f"{source_text}"
     )
 
 
@@ -548,10 +758,21 @@ class Translator:
         self._gpu_layers = 0
         self._configured_threads = 0
         self._actual_threads = _resolve_n_threads(0)
+        self._active_model_path = MODEL_PATH
+        self._active_model_relpath = f"Hy-MT3-1.8B-GGUF/{MODEL_FILENAME}"
+        self._active_model_id = DEFAULT_MODEL_ID_ALIAS
 
     @property
     def status(self) -> str:
         return self._status_message
+
+    @property
+    def active_model_id(self) -> str:
+        return self._active_model_id
+
+    @property
+    def active_model_relpath(self) -> str:
+        return self._active_model_relpath
 
     @property
     def device_info(self) -> dict:
@@ -590,18 +811,23 @@ class Translator:
 
         with self._setup_lock:
             try:
-                # 本地缺少模型时，按配置的下载源自动下载
-                if not os.path.exists(MODEL_PATH):
+                target_path, rel_path, is_custom = _resolve_active_model_path()
+                self._active_model_path = target_path
+                self._active_model_relpath = rel_path
+                self._active_model_id = model_id_from_path(target_path)
+
+                # 本地缺少默认模型时，按配置的下载源自动下载
+                if not is_custom and not os.path.exists(target_path):
                     if _OFFLINE_MODE:
                         raise FileNotFoundError(
-                            f"模型文件未找到: {MODEL_PATH}\n"
+                            f"模型文件未找到: {target_path}\n"
                             "当前为离线模式（POPTRANS_OFFLINE=1），已禁止联网下载。"
                             "请将模型文件放置到上述路径，或取消离线模式后重试。"
                         )
                     update_status("首次使用需下载 Hy-MT3 模型（约 1.26GB）...")
                     self._download_model(update_status)
 
-                update_status("正在加载翻译模型...")
+                update_status(f"正在加载翻译模型 ({self._active_model_id})...")
                 self._load_model()
                 loaded_status = self._status_message
                 self._warmup_model()
@@ -796,9 +1022,14 @@ class Translator:
         self._configured_threads = configured_threads
         self._actual_threads = n_threads
 
+        target_path, rel_path, _is_custom = _resolve_active_model_path()
+        self._active_model_path = target_path
+        self._active_model_relpath = rel_path
+        self._active_model_id = model_id_from_path(target_path)
+
         def load_llama(n_gpu_layers: int):
             common_kwargs = {
-                "model_path": MODEL_PATH,
+                "model_path": self._active_model_path,
                 "n_ctx": MODEL_N_CTX,
                 "n_gpu_layers": n_gpu_layers,
                 "n_threads": n_threads,
@@ -910,9 +1141,21 @@ class Translator:
             model.close()
     # ── 翻译 ──────────────────────────────────────────────
 
-    def _complete(self, source_text: str, target_code: str) -> Optional[str]:
+    def _complete(
+        self,
+        source_text: str,
+        target_code: str,
+        style: str = "default",
+        glossary: Tuple[Tuple[str, str], ...] = (),
+    ) -> Optional[str]:
         """单次调用模型完成一段文本的翻译，按剩余上下文与源文长度动态分配输出上限。"""
-        prompt = build_translation_prompt(target_code, source_text)
+        matched_glossary = filter_glossary_for_text(source_text, glossary)
+        prompt = build_translation_prompt(
+            target_code,
+            source_text,
+            style=style,
+            glossary=matched_glossary,
+        )
         max_tokens = self._compute_max_tokens(source_text, prompt)
 
         with self._infer_lock:
@@ -935,6 +1178,8 @@ class Translator:
         self,
         text: str,
         target_lang: Optional[str] = None,
+        style: Optional[str] = None,
+        glossary: Optional[list] = None,
     ) -> Tuple[Optional[str], Optional[str]]:
         """
         翻译文本。未指定目标语言时，自动进行中英文互译。
@@ -942,6 +1187,8 @@ class Translator:
         Args:
             text: 待翻译文本
             target_lang: 目标语言代码或名称，例如 vi、vi-VN、越南语
+            style: 翻译风格（default / academic / technical / concise）
+            glossary: 可选自定义术语表列表
 
         Returns:
             (翻译结果, 错误信息) — 成功时错误信息为 None
@@ -955,10 +1202,18 @@ class Translator:
 
         try:
             normalized_target = normalize_target_language(target_lang)
+            normalized_style = normalize_translation_style(style)
         except ValueError as error:
             return None, str(error)
 
-        cache_key = (text, normalized_target or "auto")
+        normalized_glossary = normalize_glossary(glossary)
+        matched_glossary = filter_glossary_for_text(text, normalized_glossary)
+        cache_key = (
+            text,
+            normalized_target or "auto",
+            normalized_style,
+            matched_glossary,
+        )
         cached_result = self._get_cached_translation(cache_key)
         if cached_result is not None:
             logger.info(f"翻译缓存命中: {text[:30]}...")
@@ -986,13 +1241,23 @@ class Translator:
                 logger.info(f"翻译长文分块: chunks={len(chunks)}")
                 results = []
                 for chunk in chunks:
-                    part = self._complete(chunk, target_code)
+                    part = self._complete(
+                        chunk,
+                        target_code,
+                        style=normalized_style,
+                        glossary=matched_glossary,
+                    )
                     if part is None:
                         return None, "翻译分块失败（模型返回空结果）"
                     results.append(part)
                 result = "\n".join(results)
             else:
-                result = self._complete(text, target_code)
+                result = self._complete(
+                    text,
+                    target_code,
+                    style=normalized_style,
+                    glossary=matched_glossary,
+                )
 
             if result:
                 self._store_cached_translation(cache_key, result)
@@ -1009,8 +1274,10 @@ class Translator:
         self,
         text: str,
         target_lang: Optional[str] = None,
+        style: Optional[str] = None,
+        glossary: Optional[list] = None,
     ):
-        """流式输出翻译结果的生成器"""
+        """流式输出翻译结果的生成器（支持 LRU 缓存命中与完成后写入）。"""
         if not self.ready:
             yield "翻译引擎未就绪"
             return
@@ -1021,17 +1288,40 @@ class Translator:
 
         try:
             normalized_target = normalize_target_language(target_lang)
+            normalized_style = normalize_translation_style(style)
+            normalized_glossary = normalize_glossary(glossary)
+            matched_glossary = filter_glossary_for_text(text, normalized_glossary)
+            cache_key = (
+                text,
+                normalized_target or "auto",
+                normalized_style,
+                matched_glossary,
+            )
+            cached_result = self._get_cached_translation(cache_key)
+            if cached_result is not None:
+                logger.info(f"流式翻译缓存命中: {text[:30]}...")
+                yield cached_result
+                return
+
             if normalized_target:
                 target_code = normalized_target
             else:
                 target_code = "en" if self._is_chinese(text) else "zh"
 
             chunks, split = _split_long_text(text, token_counter=self._count_tokens)
+            collected = []
             with self._infer_lock:
                 for index, chunk in enumerate(chunks):
                     if split and index > 0:
+                        collected.append("\n")
                         yield "\n"
-                    prompt = build_translation_prompt(target_code, chunk)
+                    chunk_glossary = filter_glossary_for_text(chunk, matched_glossary)
+                    prompt = build_translation_prompt(
+                        target_code,
+                        chunk,
+                        style=normalized_style,
+                        glossary=chunk_glossary,
+                    )
                     max_tokens = self._compute_max_tokens(chunk, prompt)
                     response_stream = self._model.create_chat_completion(
                         messages=[{"role": "user", "content": prompt}],
@@ -1044,7 +1334,12 @@ class Translator:
                             delta = part["choices"][0].get("delta", {})
                             content = delta.get("content")
                             if content:
+                                collected.append(content)
                                 yield content
+
+            full_result = "".join(collected).strip()
+            if full_result:
+                self._store_cached_translation(cache_key, full_result)
 
         except Exception as e:
             logger.exception(f"流式翻译失败: {text[:30]}...")

@@ -5,11 +5,19 @@ import unittest
 from unittest.mock import patch
 
 from backend.translator import (
+    DEFAULT_MODEL_ID_ALIAS,
+    MODEL_FILENAME,
     Translator,
     _read_cpu_threads,
     _resolve_n_threads,
     build_translation_prompt,
+    discover_local_models,
+    filter_glossary_for_text,
+    model_id_from_path,
+    normalize_active_model_relpath,
+    normalize_glossary,
     normalize_target_language,
+    normalize_translation_style,
 )
 
 
@@ -166,6 +174,131 @@ class TranslatorLanguageTests(unittest.TestCase):
 
         self.translator._model = BrokenModel()
         self.translator._warmup_model()
+
+    def test_stream_caches_result_and_isolates_target_lang(self):
+        class StreamingModel:
+            def __init__(self):
+                self.calls = 0
+
+            def create_chat_completion(self, messages, stream=False, **kwargs):
+                self.calls += 1
+                self.assert_stream = stream
+                return iter([
+                    {"choices": [{"delta": {"content": "こん"}}]},
+                    {"choices": [{"delta": {"content": "にちは"}}]},
+                ])
+
+        model = StreamingModel()
+        self.translator._model = model
+
+        first = "".join(self.translator.chat_completion_stream("你好", "ja"))
+        second = "".join(self.translator.chat_completion_stream("你好", "ja"))
+        third = "".join(self.translator.chat_completion_stream("你好", None))
+
+        self.assertEqual(first, "こんにちは")
+        self.assertEqual(second, "こんにちは")
+        self.assertEqual(third, "こんにちは")
+        self.assertEqual(model.calls, 2)
+
+    def test_stream_error_does_not_pollute_cache(self):
+        class FailingStreamModel:
+            def create_chat_completion(self, messages, stream=False, **kwargs):
+                def gen():
+                    yield {"choices": [{"delta": {"content": "partial"}}]}
+                    raise RuntimeError("stream boom")
+
+                return gen()
+
+        self.translator._model = FailingStreamModel()
+        output = "".join(self.translator.chat_completion_stream("你好", "fr"))
+        self.assertIn("partial", output)
+        self.assertIn("翻译出错", output)
+        self.assertIsNone(self.translator._get_cached_translation(("你好", "fr", "default", ())))
+
+    def test_style_normalization_and_prompt_generation(self):
+        self.assertEqual(normalize_translation_style(None), "default")
+        self.assertEqual(normalize_translation_style(" Academic "), "academic")
+        with self.assertRaisesRegex(ValueError, "不支持的翻译风格"):
+            normalize_translation_style("poetic")
+
+        default_prompt = build_translation_prompt("zh", "Hello")
+        self.assertNotIn("参考下面的翻译", default_prompt)
+        self.assertNotIn("academic", default_prompt)
+
+        styled_no_glossary = build_translation_prompt("zh", "Use PopTrans SDK", style="technical")
+        header, body = styled_no_glossary.split(":\n\n", 1)
+        self.assertIn("technical documentation style", header)
+        self.assertEqual(body, "Use PopTrans SDK")
+
+        concise_prompt = build_translation_prompt("zh", "Hello world", style="concise")
+        self.assertIn("into concise, natural Chinese", concise_prompt.split(":\n\n", 1)[0])
+
+        glossary_prompt = build_translation_prompt(
+            "zh",
+            "Use PopTrans SDK",
+            style="technical",
+            glossary=(("PopTrans", "PopTrans 翻译器"),),
+        )
+        self.assertIn("参考下面的翻译：\nPopTrans 翻译成PopTrans 翻译器\n", glossary_prompt)
+        self.assertIn("以技术文档风格（保留代码与专业术语）翻译为中文", glossary_prompt)
+        self.assertTrue(glossary_prompt.endswith("\n\nUse PopTrans SDK"))
+
+    def test_glossary_filters_to_present_terms_and_isolates_cache(self):
+        glossary = [
+            {"source": "PopTrans", "target": "PopTrans 翻译器"},
+            {"source": "UnusedTerm", "target": "不会出现"},
+            {"source": "  poptrans  ", "target": "重复项被去重"},
+        ]
+        norm = normalize_glossary(glossary)
+        self.assertEqual(norm, (("PopTrans", "PopTrans 翻译器"), ("UnusedTerm", "不会出现")))
+        self.assertEqual(
+            filter_glossary_for_text("Run poptrans locally", norm),
+            (("PopTrans", "PopTrans 翻译器"),),
+        )
+
+        # Unmatched glossary shares cache with empty glossary.
+        r1, _ = self.translator.translate("Hello world", "zh", style="default", glossary=[{"source": "Absent", "target": "无"}])
+        r2, _ = self.translator.translate("Hello world", "zh", style="default", glossary=[])
+        self.assertEqual(r1, r2)
+        self.assertEqual(len(self.translator._model.prompts), 1)
+
+        # Different style or matched glossary misses cache and builds distinct prompts.
+        r3, _ = self.translator.translate("Hello world", "zh", style="concise", glossary=[])
+        r4, _ = self.translator.translate("Hello world", "zh", style="default", glossary=[{"source": "world", "target": "世界"}])
+        self.assertNotEqual(r1, r3)
+        self.assertNotEqual(r1, r4)
+        self.assertEqual(len(self.translator._model.prompts), 3)
+        self.assertIn("world 翻译成世界", self.translator._model.prompts[2])
+
+    def test_normalize_and_discover_local_models(self):
+        self.assertEqual(
+            normalize_active_model_relpath(r"custom\My-Model-Q8.gguf"),
+            "custom/My-Model-Q8.gguf",
+        )
+        self.assertEqual(normalize_active_model_relpath("../secret.gguf"), "")
+        self.assertEqual(normalize_active_model_relpath(r"C:\models\a.gguf"), "")
+        self.assertEqual(normalize_active_model_relpath("/etc/a.gguf"), "")
+        self.assertEqual(normalize_active_model_relpath("notes.txt"), "")
+        self.assertEqual(model_id_from_path(f"/x/{MODEL_FILENAME}"), DEFAULT_MODEL_ID_ALIAS)
+        self.assertEqual(model_id_from_path("/x/Qwen3-4B-Q4.gguf"), "Qwen3-4B-Q4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            default_dir = os.path.join(tmp, "Hy-MT3-1.8B-GGUF")
+            os.makedirs(default_dir)
+            with open(os.path.join(default_dir, MODEL_FILENAME), "wb") as f:
+                f.write(b"default")
+            with open(os.path.join(tmp, "custom.gguf"), "wb") as f:
+                f.write(b"custom")
+            with open(os.path.join(tmp, "partial.gguf.part"), "wb") as f:
+                f.write(b"part")
+            with open(os.path.join(tmp, "empty.gguf"), "wb") as f:
+                f.write(b"")
+
+            discovered = discover_local_models(tmp)
+            self.assertEqual(len(discovered), 2)
+            self.assertEqual(discovered[0]["id"], DEFAULT_MODEL_ID_ALIAS)
+            self.assertEqual(discovered[1]["id"], "custom")
+            self.assertEqual(discovered[1]["rel_path"], "custom.gguf")
 
 
 if __name__ == "__main__":
