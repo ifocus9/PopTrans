@@ -47,7 +47,9 @@ Powered by local **Hy-MT3-1.8B** (`llama.cpp`), **Vulkan / CUDA GPU & CPU suppor
 
 ## 📸 Screenshots
 
-<!-- TODO: Drop in 10s demo GIFs here once recorded (e.g. images/demo-select.gif, images/demo-ocr.gif) -->
+| Selection Streaming (`Ctrl+Alt+Q` + Glossary) | Fixed-Region Live Watch (`Ctrl+Alt+W`) |
+| :---: | :---: |
+| ![Selection streaming demo](images/demo-select.gif) | ![Live watch subtitle translation demo](images/demo-watch.gif) |
 
 | Selection / OCR Popup | Translation Workbench | Settings |
 | :---: | :---: | :---: |

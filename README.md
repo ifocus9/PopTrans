@@ -47,7 +47,9 @@
 
 ## 📸 效果预览
 
-<!-- TODO: Drop in 10s demo GIFs here once recorded (e.g. images/demo-select.gif, images/demo-ocr.gif) -->
+| 划词流式翻译（`Ctrl+Alt+Q` + 动态术语表） | 固定区域实时监控字幕（`Ctrl+Alt+W`） |
+| :---: | :---: |
+| ![划词流式翻译演示](images/demo-select.gif) | ![实时监控字幕翻译演示](images/demo-watch.gif) |
 
 | 划词 / OCR 结果弹窗 | 文本翻译工作台 | 设置界面 |
 | :---: | :---: | :---: |
