@@ -1,0 +1,31 @@
+{
+  "version": "1.6.0",
+  "description": "100% offline Windows AI translator & OCR powered by local llama.cpp LLM",
+  "homepage": "https://github.com/ifocus9/PopTrans",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/ifocus9/PopTrans/releases/download/v1.6.0/PopTrans-v1.6.0.zip",
+      "hash": "292e63c0881a8b90c7398d5654543063f478bf084051d68010b9117bb256edeb"
+    }
+  },
+  "shortcuts": [
+    [
+      "PopTrans.exe",
+      "PopTrans"
+    ]
+  ],
+  "persist": [
+    "settings.json",
+    "history.json",
+    "models\\Hy-MT3-1.8B-GGUF"
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/ifocus9/PopTrans/releases/download/v$version/PopTrans-v$version.zip"
+      }
+    }
+  }
+}

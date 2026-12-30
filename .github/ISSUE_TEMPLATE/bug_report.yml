@@ -1,0 +1,80 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior in PopTrans
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写以下信息，以便更快定位与修复。
+        **隐私提示**：粘贴 `translate.log` 或截图前，请先移除可能包含的个人隐私文本。
+
+  - type: input
+    id: version
+    attributes:
+      label: PopTrans 版本 / Version
+      description: 可在下载包文件名或设置中查看（如 v1.6.0）
+      placeholder: v1.6.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / OS
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: accel
+    attributes:
+      label: 加速模式 / Acceleration Mode
+      options:
+        - auto (自动检测)
+        - gpu (显卡加速)
+        - cpu (纯 CPU)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: 硬件信息 / Hardware (可选)
+      description: 例如 CPU 型号、内存大小、显卡型号与显存
+      placeholder: e.g. i5-12400 / 16GB RAM / RTX 3060 12GB
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 启动 PopTrans...
+        2. 按下 Ctrl+Alt+Q / Ctrl+Alt+E...
+        3. 观察到...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为 / Expected Behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为 / Actual Behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或报错信息 / Logs (可选)
+      description: 可在设置中开启日志后复现，并粘贴 translate.log 相关片段（注意脱敏隐私内容）
+      render: text

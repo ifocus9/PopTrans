@@ -1,0 +1,31 @@
+name: Feature Request / 功能建议
+description: Suggest a new feature or enhancement for PopTrans
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！如果是开放式想法或使用交流，也欢迎前往 [GitHub Discussions](https://github.com/ifocus9/PopTrans/discussions)。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 遇到的问题或使用场景 / Problem or Use Case
+      description: 描述你想解决什么痛点或典型工作流
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的方案 / Proposed Solution
+      description: 清晰描述你希望实现的功能或交互方式
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案或其他参考 / Alternatives (可选)
+      description: 是否参考了其他工具的做法，或有临时替代方案？

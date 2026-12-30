@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions / 使用交流与问答
+    url: https://github.com/ifocus9/PopTrans/discussions
+    about: 提问、分享第三方工具接入配置、探讨新功能或交流模型体验

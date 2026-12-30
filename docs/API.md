@@ -15,9 +15,12 @@ AI 引擎（`ai_engine.exe` / `backend/api_server.py`）基于 FastAPI 提供本
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/health` | 健康检查，查询模型加载状态 |
+| `GET` | `/v1/models` | OpenAI 兼容的本地模型列表 |
 | `POST` | `/api/v1/ocr` | 图片 OCR 文字识别 |
 | `POST` | `/api/v1/ocr_translate` | 图片 OCR 识别并翻译 |
 | `POST` | `/v1/chat/completions` | OpenAI 兼容的翻译接口（支持流式） |
+
+> **CORS 策略**：服务仅放行 `127.0.0.1`、`localhost` 及浏览器扩展源（`chrome-extension://` / `moz-extension://` / `edge-extension://`），方便「沉浸式翻译」等插件直接调用，同时拒绝外网网页跨域访问。
 
 ---
 
@@ -36,6 +39,9 @@ AI 引擎（`ai_engine.exe` / `backend/api_server.py`）基于 FastAPI 提供本
 | `status` | string | 固定为 `ok`，表示服务进程存活 |
 | `translator_ready` | bool | 翻译模型是否加载完成、可以翻译 |
 | `translator_status` | string | 翻译模型当前状态描述文本（如加载进度/下载提示） |
+| `active_model` | string | 当前活跃模型 ID（默认 `hy-mt3-1.8b`，自定义模型取 `.gguf` 文件名） |
+| `active_model_path` | string | 当前模型相对 `models/` 的路径 |
+| `device_info` | object | 当前推理硬件与加速后端信息（如 GPU/CPU 模式、设备详情） |
 | `ocr_loaded` | bool | OCR 引擎是否已加载（懒加载，首次识别后为 `true`） |
 
 ### 返回示例
@@ -44,7 +50,16 @@ AI 引擎（`ai_engine.exe` / `backend/api_server.py`）基于 FastAPI 提供本
 {
   "status": "ok",
   "translator_ready": true,
-  "translator_status": "模型已就绪",
+  "translator_status": "翻译引擎就绪 (GPU 加速)",
+  "active_model": "hy-mt3-1.8b",
+  "active_model_path": "Hy-MT3-1.8B-GGUF/Hy-MT3-1.8B-Q4_K_M.gguf",
+  "device_info": {
+    "configured": "auto",
+    "actual": "gpu",
+    "gpu_layers": -1,
+    "configured_threads": 0,
+    "threads": 8
+  },
   "ocr_loaded": false
 }
 ```
@@ -53,6 +68,34 @@ AI 引擎（`ai_engine.exe` / `backend/api_server.py`）基于 FastAPI 提供本
 
 ```bash
 curl http://127.0.0.1:8989/health
+```
+
+---
+
+## GET /v1/models
+
+OpenAI 兼容的模型列表接口，返回当前活跃模型以及 `models/` 目录下自动扫描到的全部 `.gguf` 模型。
+
+### 返回示例
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "hy-mt3-1.8b",
+      "object": "model",
+      "created": 1735540000,
+      "owned_by": "poptrans-local"
+    }
+  ]
+}
+```
+
+### 请求示例
+
+```bash
+curl http://127.0.0.1:8989/v1/models
 ```
 
 ---
@@ -68,7 +111,6 @@ curl http://127.0.0.1:8989/health
 | 参数 | 位置 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
 | `file` | form-data | file | 是 | 图片文件，`Content-Type` 必须以 `image/` 开头 |
-| `target_lang` | form-data | string | 否 | 目标语言代码或名称；不传时保持中英文自动互译 |
 
 ### 返回参数
 
@@ -115,6 +157,7 @@ curl -X POST http://127.0.0.1:8989/api/v1/ocr \
 | 参数 | 位置 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
 | `file` | form-data | file | 是 | 图片文件，`Content-Type` 必须以 `image/` 开头 |
+| `target_lang` | form-data | string | 否 | 目标语言代码或名称；不传时保持中英文自动互译 |
 
 ### 返回参数
 
@@ -144,6 +187,7 @@ curl -X POST http://127.0.0.1:8989/api/v1/ocr \
 | --- | --- | --- |
 | `400` | 上传文件不是图片 | `Must be an image file` |
 | `400` | `target_lang` 不受支持 | 返回支持的语言代码列表 |
+| `400` | `style` 不受支持 | 返回支持的翻译风格列表 |
 | `503` | 翻译模型尚未就绪 | `Translator model is loading or not ready.` |
 | `500` | 识别或翻译过程异常 | 具体异常信息 |
 
@@ -172,6 +216,8 @@ OpenAI Chat Completions 兼容接口。服务会取消息列表中**最后一条
 | `messages[].content` | string | 是 | — | 消息内容 |
 | `stream` | bool | 否 | `false` | 是否使用 SSE 流式返回 |
 | `target_lang` | string | 否 | `null` | 目标语言代码或名称；不传时保持中英文自动互译 |
+| `style` | string | 否 | `"default"` | 翻译风格：`default` / `academic`（学术）/ `technical`（技术）/ `concise`（简洁） |
+| `glossary` | object[] | 否 | `[]` | 自定义术语表（`[{"source":"...","target":"..."}]`），仅注入当前原文实际命中的条目 |
 
 > 仅最后一条 `user` 消息会被用于翻译；其它消息（含 `system`）当前不参与处理。
 >
@@ -201,12 +247,18 @@ OpenAI Chat Completions 兼容接口。服务会取消息列表中**最后一条
 
 ```json
 {
+  "id": "chatcmpl-0123456789abcdef01234567",
+  "object": "chat.completion",
+  "created": 1735540000,
+  "model": "hy-mt3-1.8b",
   "choices": [
     {
+      "index": 0,
       "message": {
         "role": "assistant",
         "content": "你好世界"
-      }
+      },
+      "finish_reason": "stop"
     }
   ]
 }
@@ -216,12 +268,14 @@ OpenAI Chat Completions 兼容接口。服务会取消息列表中**最后一条
 
 - **Content-Type**：`text/event-stream`
 
-以 SSE 逐块推送，每个数据块为一段增量文本，结构与 OpenAI 流式格式一致；流结束时发送 `[DONE]`：
+以 SSE 逐块推送，每个数据块符合 OpenAI `chat.completion.chunk` 格式，结束时发送 `finish_reason: "stop"` 尾块与 `[DONE]`：
 
 ```text
-data: {"choices":[{"delta":{"content":"你好"}}]}
+data: {"id":"chatcmpl-0123456789abcdef01234567","object":"chat.completion.chunk","created":1735540000,"model":"hy-mt3-1.8b","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}]}
 
-data: {"choices":[{"delta":{"content":"世界"}}]}
+data: {"id":"chatcmpl-0123456789abcdef01234567","object":"chat.completion.chunk","created":1735540000,"model":"hy-mt3-1.8b","choices":[{"index":0,"delta":{"content":"世界"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-0123456789abcdef01234567","object":"chat.completion.chunk","created":1735540000,"model":"hy-mt3-1.8b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
 
 data: [DONE]
 ```
@@ -237,6 +291,7 @@ data: [DONE]
 | `400` | `messages` 为空 | `Messages cannot be empty` |
 | `400` | 未找到 `user` 消息 | `No user message found` |
 | `400` | `target_lang` 不受支持 | 返回支持的语言代码列表 |
+| `400` | `style` 不受支持 | 返回支持的翻译风格列表 |
 | `503` | 翻译模型尚未就绪 | `Translator model is loading or not ready.` |
 | `500` | 翻译过程出错 | 具体错误信息 |
 | `501` | 请求流式但引擎不支持 | `Streaming not implemented in translator` |
@@ -274,4 +329,4 @@ curl -N -X POST http://127.0.0.1:8989/v1/chat/completions \
 - 不传 `target_lang` 时，翻译方向仍由输入文本自动判断，保持原有中英文互译行为。
 - 显式传入 `target_lang` 时，文本会固定翻译为指定语言。
 - 翻译结果带有 LRU 缓存，缓存按“原文 + 目标语言”隔离。
-- 首次调用翻译前，模型可能仍在加载或下载（约 1.13GB），此时相关接口返回 `503`，可先轮询 `/health` 等待 `translator_ready` 为 `true`。
+- 首次调用翻译前，模型可能仍在加载或下载（约 1.26GB），此时相关接口返回 `503`，可先轮询 `/health` 等待 `translator_ready` 为 `true`。
