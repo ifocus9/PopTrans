@@ -29,6 +29,12 @@ const (
 	EventHotkeyResume = 5
 	// EventWakeBackend requests the host to ensure the AI backend is running.
 	EventWakeBackend = 6
+	// EventWatchStop stops active real-time OCR watch translation.
+	EventWatchStop = 7
+	// EventWatchTogglePause pauses or resumes active real-time OCR watch translation.
+	EventWatchTogglePause = 8
+	// EventWatchReselect stops current watch and re-opens region selection overlay.
+	EventWatchReselect = 9
 
 	processQueryLimitedInformation = 0x1000
 	stillActive                    = 259

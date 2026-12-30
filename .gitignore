@@ -43,6 +43,7 @@ models/
 
 # Config files with sensitive data
 settings.json
+history.json
 
 # OS files
 .DS_Store

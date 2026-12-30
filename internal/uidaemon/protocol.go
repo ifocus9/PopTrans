@@ -21,6 +21,7 @@ const (
 	EndpointNotifyConfig      = "/notify/config-saved"
 	EndpointNotifyHotkeyHold  = "/notify/hotkey-hold"
 	EndpointNotifyWakeBackend = "/notify/wake-backend"
+	EndpointNotifyWatchAction = "/notify/watch-action"
 
 	headerToken = "X-PopTrans-Token"
 )
@@ -42,13 +43,31 @@ type Status struct {
 	HotkeysPaused bool   `json:"hotkeys_paused"`
 }
 
+// WatchRect carries the screen-space capture region for real-time OCR watch mode.
+type WatchRect struct {
+	Left   int32 `json:"left"`
+	Top    int32 `json:"top"`
+	Right  int32 `json:"right"`
+	Bottom int32 `json:"bottom"`
+}
+
 // ResultPayload is pushed by the host to update the result window.
 type ResultPayload struct {
-	Source    string `json:"source"`
-	Result    string `json:"result"`
-	Error     string `json:"error"`
-	Loading   bool   `json:"loading"`
-	ElapsedMS int64  `json:"elapsed_ms,omitempty"`
+	Source      string     `json:"source"`
+	Result      string     `json:"result"`
+	Error       string     `json:"error"`
+	Loading     bool       `json:"loading"`
+	Streaming   bool       `json:"streaming,omitempty"`
+	TargetLang  string     `json:"target_lang,omitempty"`
+	ElapsedMS   int64      `json:"elapsed_ms,omitempty"`
+	Watching    bool       `json:"watching,omitempty"`
+	WatchPaused bool       `json:"watch_paused,omitempty"`
+	WatchRect   *WatchRect `json:"watch_rect,omitempty"`
+}
+
+// WatchActionPayload sends a real-time watch control command from UI to host.
+type WatchActionPayload struct {
+	Action string `json:"action"` // "stop" | "toggle-pause" | "reselect"
 }
 
 // ConfigSavedPayload is sent from UI to host after settings are saved.

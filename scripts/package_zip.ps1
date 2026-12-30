@@ -62,7 +62,7 @@ New-Item -ItemType Directory -Path $tempStaging -Force | Out-Null
 
 try {
     Write-Host "[INFO] Staging files for packaging..." -ForegroundColor Cyan
-    $excludedFiles = @("*.log", "*~", "settings.json", "capture_selection.py", "translate-wails.exe", "translate-ui-endpoint.json")
+    $excludedFiles = @("*.log", "*~", "settings.json", "history.json", "capture_selection.py", "translate-wails.exe", "translate-ui-endpoint.json")
     if (-not $IncludeModel) {
         $excludedFiles = @("*.gguf", "*.part") + $excludedFiles
     }

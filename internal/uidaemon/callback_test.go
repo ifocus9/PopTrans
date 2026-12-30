@@ -100,3 +100,56 @@ func TestCallbackServerWakeBackendEvent(t *testing.T) {
 	}
 }
 
+func TestCallbackServerWatchActions(t *testing.T) {
+	events := make(chan int, 4)
+	server := NewCallbackServer(func(event int) {
+		events <- event
+	})
+	url, token, err := server.Start()
+	if err != nil {
+		t.Fatalf("start callback server: %v", err)
+	}
+	defer server.Stop()
+
+	client := NewNotifyClient(url, token)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	cases := []struct {
+		action string
+		want   int
+	}{
+		{"toggle-pause", EventWatchTogglePause},
+		{"reselect", EventWatchReselect},
+		{"stop", EventWatchStop},
+	}
+	for _, tc := range cases {
+		if err := client.WatchAction(ctx, tc.action); err != nil {
+			t.Fatalf("watch action %q failed: %v", tc.action, err)
+		}
+		select {
+		case got := <-events:
+			if got != tc.want {
+				t.Fatalf("action %q event = %d, want %d", tc.action, got, tc.want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("action %q event not delivered", tc.action)
+		}
+	}
+
+	req, err := http.NewRequest(http.MethodPost, url+EndpointNotifyWatchAction, strings.NewReader(`{"action":"unknown"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(TokenHeader(), token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid watch action status = %d, want 400", resp.StatusCode)
+	}
+}
+

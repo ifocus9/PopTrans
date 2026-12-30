@@ -486,3 +486,191 @@ func TestCpuThreadsAndResidentIdleSettings(t *testing.T) {
 	}
 }
 
+func TestTargetLangAndSmartLineMergeDefaultsAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TargetLang != "" {
+		t.Fatalf("target_lang should default to empty (auto), got %q", cfg.TargetLang)
+	}
+	if !cfg.SmartLineMerge {
+		t.Fatal("smart_line_merge should default to true")
+	}
+
+	// Legacy settings.json without smart_line_merge keeps default true.
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"theme":"dark"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !legacy.SmartLineMerge {
+		t.Fatal("missing smart_line_merge should default to true")
+	}
+
+	// Explicit false is preserved and TargetLang is normalized.
+	if err := os.WriteFile(
+		filepath.Join(dir, "settings.json"),
+		[]byte(`{"smart_line_merge":false,"target_lang":"zh_Hant"}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.SmartLineMerge {
+		t.Fatal("explicit smart_line_merge=false should be preserved")
+	}
+	if loaded.TargetLang != "zh-hant" {
+		t.Fatalf("target_lang = %q, want zh-hant", loaded.TargetLang)
+	}
+
+	if got := NormalizeTargetLang("JA"); got != "ja" {
+		t.Fatalf("NormalizeTargetLang(JA) = %q, want ja", got)
+	}
+	if got := NormalizeTargetLang("auto"); got != "" {
+		t.Fatalf("NormalizeTargetLang(auto) = %q, want empty", got)
+	}
+	if got := NormalizeTargetLang("invalid-lang"); got != "" {
+		t.Fatalf("NormalizeTargetLang(invalid-lang) = %q, want empty", got)
+	}
+
+	loaded.TargetLang = "vi"
+	if err := Save(dir, loaded); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.TargetLang != "vi" || saved.SmartLineMerge {
+		t.Fatalf("unexpected round-trip config: target_lang=%q smart_line_merge=%t", saved.TargetLang, saved.SmartLineMerge)
+	}
+}
+
+func TestTranslationStyleGlossaryAndHistoryEnabled(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TranslationStyle != "default" || !cfg.HistoryEnabled || len(cfg.Glossary) != 0 {
+		t.Fatalf("unexpected defaults: style=%q history=%t glossary=%+v", cfg.TranslationStyle, cfg.HistoryEnabled, cfg.Glossary)
+	}
+
+	// Legacy file without history_enabled keeps default true.
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"theme":"light"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !legacy.HistoryEnabled {
+		t.Fatal("missing history_enabled should default to true")
+	}
+
+	// Explicit false, style normalization, and glossary deduplication/trimming.
+	if err := os.WriteFile(
+		filepath.Join(dir, "settings.json"),
+		[]byte(`{"history_enabled":false,"translation_style":" TECHNICAL ","glossary":[{"source":"  PopTrans ","target":" PopTrans 工具 "},{"source":"poptrans","target":"dup"},{"source":"","target":"empty"}]}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.HistoryEnabled {
+		t.Fatal("explicit history_enabled=false should be preserved")
+	}
+	if loaded.TranslationStyle != "technical" {
+		t.Fatalf("style = %q, want technical", loaded.TranslationStyle)
+	}
+	if len(loaded.Glossary) != 1 || loaded.Glossary[0].Source != "PopTrans" || loaded.Glossary[0].Target != "PopTrans 工具" {
+		t.Fatalf("unexpected normalized glossary: %+v", loaded.Glossary)
+	}
+	if NormalizeTranslationStyle("unknown") != "default" {
+		t.Fatal("expected unknown style to fall back to default")
+	}
+}
+
+func TestActiveModelPathNormalizationAndPersistence(t *testing.T) {
+	if got := NormalizeActiveModelPath(`custom\Qwen3-4B.gguf`); got != "custom/Qwen3-4B.gguf" {
+		t.Fatalf("got %q, want custom/Qwen3-4B.gguf", got)
+	}
+	for _, bad := range []string{"", "../secret.gguf", `C:\models\a.gguf`, "/etc/a.gguf", "notes.txt", "./a.gguf"} {
+		if got := NormalizeActiveModelPath(bad); got != "" {
+			t.Fatalf("expected %q rejected, got %q", bad, got)
+		}
+	}
+
+	dir := t.TempDir()
+	cfg := Default
+	cfg.ActiveModelPath = `custom\MyModel.gguf`
+	if err := Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ActiveModelPath != "custom/MyModel.gguf" {
+		t.Fatalf("ActiveModelPath = %q, want custom/MyModel.gguf", loaded.ActiveModelPath)
+	}
+}
+
+func TestWatchSettingsDefaultsClampAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WatchHotkey != "<ctrl>+<alt>+w" || cfg.WatchHotkeyDisplay != "Ctrl+Alt+W" || cfg.WatchIntervalMS != DefaultWatchIntervalMS {
+		t.Fatalf("unexpected watch defaults: hotkey=%q display=%q interval=%d", cfg.WatchHotkey, cfg.WatchHotkeyDisplay, cfg.WatchIntervalMS)
+	}
+
+	// Legacy file without watch fields inherits defaults.
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"theme":"system"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.WatchHotkey != "<ctrl>+<alt>+w" || legacy.WatchIntervalMS != DefaultWatchIntervalMS {
+		t.Fatalf("unexpected legacy watch fallback: %+v", legacy)
+	}
+
+	// Clamping checks.
+	if got := ClampWatchIntervalMS(0); got != DefaultWatchIntervalMS {
+		t.Fatalf("ClampWatchIntervalMS(0) = %d, want %d", got, DefaultWatchIntervalMS)
+	}
+	if got := ClampWatchIntervalMS(100); got != MinWatchIntervalMS {
+		t.Fatalf("ClampWatchIntervalMS(100) = %d, want %d", got, MinWatchIntervalMS)
+	}
+	if got := ClampWatchIntervalMS(99999); got != MaxWatchIntervalMS {
+		t.Fatalf("ClampWatchIntervalMS(99999) = %d, want %d", got, MaxWatchIntervalMS)
+	}
+
+	cfg.WatchHotkey = "<ctrl>+<shift>+w"
+	cfg.WatchHotkeyDisplay = "Ctrl+Shift+W"
+	cfg.WatchIntervalMS = 2500
+	if err := Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.WatchHotkey != "<ctrl>+<shift>+w" || saved.WatchHotkeyDisplay != "Ctrl+Shift+W" || saved.WatchIntervalMS != 2500 {
+		t.Fatalf("unexpected saved watch config: %+v", saved)
+	}
+}
+

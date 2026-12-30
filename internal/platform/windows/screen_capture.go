@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"runtime"
 	"unsafe"
 
 	xwindows "golang.org/x/sys/windows"
@@ -66,6 +67,9 @@ func CaptureScreenFrame(rect Rect) ([]byte, FrameFingerprint, error) {
 		return nil, FrameFingerprint{}, fmt.Errorf("invalid capture rect: %+v", rect)
 	}
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	screenDC, _, err := procGetDC.Call(0)
 	if screenDC == 0 {
 		return nil, FrameFingerprint{}, fmt.Errorf("get screen dc: %w", err)
@@ -85,9 +89,12 @@ func CaptureScreenFrame(rect Rect) ([]byte, FrameFingerprint, error) {
 	defer deleteObject(bitmap)
 
 	oldObj, _, _ := procSelectObject.Call(memDC, bitmap)
-	if oldObj != 0 {
-		defer procSelectObject.Call(memDC, oldObj)
-	}
+	selected := oldObj != 0
+	defer func() {
+		if selected {
+			procSelectObject.Call(memDC, oldObj)
+		}
+	}()
 
 	ok, _, err := procBitBlt.Call(
 		memDC,
@@ -104,8 +111,9 @@ func CaptureScreenFrame(rect Rect) ([]byte, FrameFingerprint, error) {
 		return nil, FrameFingerprint{}, fmt.Errorf("bitblt: %w", err)
 	}
 	// GetDIBits requires the bitmap not to be selected into any device context.
-	if oldObj != 0 {
+	if selected {
 		procSelectObject.Call(memDC, oldObj)
+		selected = false
 	}
 
 	stride := int(width) * 4

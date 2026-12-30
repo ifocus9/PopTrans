@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,24 +14,75 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+
+	"translate-plugin/internal/config"
 )
 
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL      string
+	httpClient   *http.Client
+	streamClient *http.Client
 }
 
 type Health struct {
 	Status           string         `json:"status"`
 	TranslatorReady  bool           `json:"translator_ready"`
 	TranslatorStatus string         `json:"translator_status"`
+	ActiveModel      string         `json:"active_model,omitempty"`
+	ActiveModelPath  string         `json:"active_model_path,omitempty"`
 	OCRLoaded        bool           `json:"ocr_loaded"`
 	DeviceInfo       map[string]any `json:"device_info,omitempty"`
 }
 
+type modelsListResponse struct {
+	Object string `json:"object"`
+	Data   []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+}
+
+// ListModels fetches model IDs from the OpenAI-compatible GET /v1/models endpoint.
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("models status: %s body: %s", resp.Status, string(body))
+	}
+	var decoded modelsListResponse
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(decoded.Data))
+	for _, item := range decoded.Data {
+		if item.ID != "" {
+			ids = append(ids, item.ID)
+		}
+	}
+	return ids, nil
+}
+
+// TranslateOptions configures optional target language, style preset, and glossary.
+type TranslateOptions struct {
+	TargetLang string
+	Style      string
+	Glossary   []config.GlossaryEntry
+}
+
 type chatRequest struct {
-	Messages []chatMessage `json:"messages"`
-	Stream   bool          `json:"stream"`
+	Messages   []chatMessage          `json:"messages"`
+	Stream     bool                   `json:"stream"`
+	TargetLang string                 `json:"target_lang,omitempty"`
+	Style      string                 `json:"style,omitempty"`
+	Glossary   []config.GlossaryEntry `json:"glossary,omitempty"`
 }
 
 type chatMessage struct {
@@ -60,10 +112,16 @@ type OCRTranslateResult struct {
 }
 
 func NewClient(baseURL string) *Client {
+	streamTransport := http.DefaultTransport.(*http.Transport).Clone()
+	streamTransport.ResponseHeaderTimeout = 35 * time.Second
 	return &Client{
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout: 35 * time.Second,
+		},
+		streamClient: &http.Client{
+			Timeout:   0,
+			Transport: streamTransport,
 		},
 	}
 }
@@ -109,14 +167,35 @@ func (c *Client) Health(ctx context.Context) (Health, error) {
 }
 
 func (c *Client) Translate(ctx context.Context, text string) (string, error) {
+	return c.TranslateWithOptions(ctx, text, TranslateOptions{})
+}
+
+func (c *Client) TranslateWithLang(ctx context.Context, text, targetLang string) (string, error) {
+	return c.TranslateWithOptions(ctx, text, TranslateOptions{TargetLang: targetLang})
+}
+
+func normalizeRequestStyle(raw string) string {
+	s := config.NormalizeTranslationStyle(raw)
+	if s == "default" {
+		return ""
+	}
+	return s
+}
+
+func (c *Client) TranslateWithOptions(ctx context.Context, text string, opts TranslateOptions) (string, error) {
 	startedAt := time.Now()
-	log.Printf("backend translate request start: chars=%d preview=%q", len(text), previewText(text, 120))
+	style := normalizeRequestStyle(opts.Style)
+	glossary := config.NormalizeGlossary(opts.Glossary)
+	log.Printf("backend translate request start: chars=%d target_lang=%q style=%q glossary=%d preview=%q", len(text), opts.TargetLang, style, len(glossary), previewText(text, 120))
 	payload := chatRequest{
 		Messages: []chatMessage{{
 			Role:    "user",
 			Content: text,
 		}},
-		Stream: false,
+		Stream:     false,
+		TargetLang: strings.TrimSpace(opts.TargetLang),
+		Style:      style,
+		Glossary:   glossary,
 	}
 
 	body, err := json.Marshal(payload)
@@ -158,6 +237,111 @@ func (c *Client) Translate(ctx context.Context, text string) (string, error) {
 
 	result := strings.TrimSpace(decoded.Choices[0].Message.Content)
 	log.Printf("backend translate success after %s: result_chars=%d preview=%q", time.Since(startedAt), len(result), previewText(result, 120))
+	return result, nil
+}
+
+type chatStreamChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content string `json:"content"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+// TranslateStream streams translation deltas via the SSE /v1/chat/completions
+// endpoint. Total request duration is bounded by ctx rather than a fixed client timeout.
+func (c *Client) TranslateStream(ctx context.Context, text, targetLang string, onChunk func(delta string)) (string, error) {
+	return c.TranslateStreamWithOptions(ctx, text, TranslateOptions{TargetLang: targetLang}, onChunk)
+}
+
+// TranslateStreamWithOptions streams translation deltas with optional style and glossary.
+func (c *Client) TranslateStreamWithOptions(ctx context.Context, text string, opts TranslateOptions, onChunk func(delta string)) (string, error) {
+	startedAt := time.Now()
+	style := normalizeRequestStyle(opts.Style)
+	glossary := config.NormalizeGlossary(opts.Glossary)
+	log.Printf("backend translate stream start: chars=%d target_lang=%q style=%q glossary=%d preview=%q", len(text), opts.TargetLang, style, len(glossary), previewText(text, 120))
+	payload := chatRequest{
+		Messages: []chatMessage{{
+			Role:    "user",
+			Content: text,
+		}},
+		Stream:     true,
+		TargetLang: strings.TrimSpace(opts.TargetLang),
+		Style:      style,
+		Glossary:   glossary,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+
+	client := c.streamClient
+	if client == nil {
+		client = c.httpClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("backend translate stream request failed after %s: %v", time.Since(startedAt), err)
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(resp.Body)
+		log.Printf("backend translate stream non-200 after %s: status=%s body=%s", time.Since(startedAt), resp.Status, string(errBody))
+		return "", fmt.Errorf("translate stream status: %s body: %s", resp.Status, string(errBody))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	var builder strings.Builder
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			break
+		}
+		var chunk chatStreamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		delta := chunk.Choices[0].Delta.Content
+		if delta == "" {
+			continue
+		}
+		builder.WriteString(delta)
+		if onChunk != nil {
+			onChunk(delta)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Printf("backend translate stream scan failed after %s: %v", time.Since(startedAt), err)
+		return "", err
+	}
+
+	result := strings.TrimSpace(builder.String())
+	if result == "" {
+		return "", errors.New("translate stream returned empty result")
+	}
+	log.Printf("backend translate stream success after %s: result_chars=%d preview=%q", time.Since(startedAt), len(result), previewText(result, 120))
 	return result, nil
 }
 

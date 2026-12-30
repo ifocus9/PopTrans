@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -14,8 +15,10 @@ import (
 
 	"translate-plugin/internal/backend"
 	"translate-plugin/internal/config"
+	"translate-plugin/internal/history"
 	applog "translate-plugin/internal/logging"
 	win "translate-plugin/internal/platform/windows"
+	"translate-plugin/internal/textnorm"
 	"translate-plugin/internal/uidaemon"
 )
 
@@ -24,6 +27,7 @@ const (
 	trayIconID      = 1001
 	hotkeyTranslate = 2001
 	hotkeyOCR       = 2002
+	hotkeyWatch     = 2003
 
 	menuIDStatus    = 3001
 	menuIDHotkey    = 3002
@@ -32,15 +36,20 @@ const (
 	menuIDToggleOCR = 3005
 	menuIDSettings  = 3006
 	menuIDTranslate = 3007
+	menuIDWatch     = 3008
 
-	wmTray           = win.WmApp + 1
-	wmTranslateDone  = win.WmApp + 2
-	wmTranslateError = win.WmApp + 3
-	wmBackendStatus  = win.WmApp + 4
-	wmTranslateLoad  = win.WmApp + 5
-	wmSettingsClosed = win.WmApp + 6
-	wmHotkeyPause    = win.WmApp + 7
-	wmHotkeyResume   = win.WmApp + 8
+	wmTray             = win.WmApp + 1
+	wmTranslateDone    = win.WmApp + 2
+	wmTranslateError   = win.WmApp + 3
+	wmBackendStatus    = win.WmApp + 4
+	wmTranslateLoad    = win.WmApp + 5
+	wmSettingsClosed   = win.WmApp + 6
+	wmHotkeyPause      = win.WmApp + 7
+	wmHotkeyResume     = win.WmApp + 8
+	wmTranslateStream  = win.WmApp + 9
+	wmWatchStop        = win.WmApp + 10
+	wmWatchTogglePause = win.WmApp + 11
+	wmWatchReselect    = win.WmApp + 12
 )
 
 var (
@@ -56,6 +65,7 @@ type App struct {
 	cfg              config.Config
 	client           *backend.Client
 	supervisor       *backend.Supervisor
+	historyStore     *history.Store
 	hwnd             win.HWND
 	icon             win.HWND
 	overlay          *SelectionOverlay
@@ -69,12 +79,24 @@ type App struct {
 	statusMu sync.Mutex
 	status   string
 
-	resultMu  sync.Mutex
-	source    string
-	result    string
-	lastErr   string
-	elapsedMS int64
-	busy      bool
+	resultMu          sync.Mutex
+	source            string
+	result            string
+	lastErr           string
+	elapsedMS         int64
+	resultTargetLang  string
+	resultWatching    bool
+	resultWatchPaused bool
+	resultWatchRect   *uidaemon.WatchRect
+	streamPending     bool
+	busy              bool
+
+	watchMu     sync.Mutex
+	watchActive bool
+	watchPaused bool
+	watchGen    uint64
+	watchRect   win.Rect
+	watchCancel context.CancelFunc
 
 	backendIdleMu      sync.Mutex
 	backendIdleUsers   int
@@ -114,6 +136,7 @@ func New() (*App, error) {
 		cfg:                cfg,
 		client:             client,
 		supervisor:         backend.NewSupervisor(baseDir, client),
+		historyStore:       history.NewStore(baseDir),
 		status:             "正在初始化...",
 		backendIdleTimeout: cfg.AIIdleTimeout(),
 		autostart:          hasArg("--autostart"),
@@ -165,6 +188,7 @@ func (a *App) Run() error {
 		log.Printf("app register hotkeys failed: %v", err)
 		win.UnregisterHotKey(a.hwnd, hotkeyTranslate)
 		win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+		win.UnregisterHotKey(a.hwnd, hotkeyWatch)
 		win.DeleteTrayIcon(a.hwnd, trayIconID)
 		win.DestroyWindow(a.hwnd)
 		return err
@@ -199,6 +223,8 @@ func (a *App) Close() {
 	}
 	a.startupCancelMu.Unlock()
 
+	a.stopWatch(false)
+
 	if a.overlay != nil {
 		a.overlay.Close()
 	}
@@ -207,6 +233,7 @@ func (a *App) Close() {
 	}
 	win.UnregisterHotKey(a.hwnd, hotkeyTranslate)
 	win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+	win.UnregisterHotKey(a.hwnd, hotkeyWatch)
 	win.DeleteTrayIcon(a.hwnd, trayIconID)
 	a.cancelBackendIdleStop()
 	a.supervisor.Stop()
@@ -240,6 +267,17 @@ func (a *App) registerOCRHotkey() error {
 		return err
 	}
 	log.Printf("app ocr hotkey registered: expr=%q modifiers=%d keycode=%d", a.cfg.OcrHotkey, ocrHotkey.Modifiers, ocrHotkey.KeyCode)
+
+	watchHotkey, err := win.ParseHotkey(a.cfg.WatchHotkey)
+	if err != nil {
+		log.Printf("app parse watch hotkey failed (skipped): expr=%q err=%v", a.cfg.WatchHotkey, err)
+		return nil
+	}
+	if err := win.RegisterHotKey(a.hwnd, hotkeyWatch, watchHotkey); err != nil {
+		log.Printf("app register watch hotkey failed (skipped): expr=%q err=%v", a.cfg.WatchHotkey, err)
+		return nil
+	}
+	log.Printf("app watch hotkey registered: expr=%q modifiers=%d keycode=%d", a.cfg.WatchHotkey, watchHotkey.Modifiers, watchHotkey.KeyCode)
 	return nil
 }
 
@@ -270,6 +308,7 @@ func (a *App) resumeHotkeys() error {
 func (a *App) unregisterHotkeys() {
 	win.UnregisterHotKey(a.hwnd, hotkeyTranslate)
 	win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+	win.UnregisterHotKey(a.hwnd, hotkeyWatch)
 }
 
 func (a *App) restoreConfig(prev config.Config, keepSuspended bool) {
@@ -333,6 +372,8 @@ func (a *App) ensureBackendReady() {
 }
 
 func (a *App) handleTranslate() {
+	a.stopWatch(false)
+
 	a.resultMu.Lock()
 	if a.busy {
 		a.resultMu.Unlock()
@@ -366,10 +407,19 @@ func (a *App) handleTranslate() {
 			a.pushError("", "未检测到选中文本")
 			return
 		}
-		log.Printf("app capture selected text success: chars=%d preview=%q", len(text), previewText(text, 120))
+		if a.cfg.SmartLineMerge {
+			text = textnorm.MergeLineBreaks(text)
+		}
+		opts := backend.TranslateOptions{
+			TargetLang: a.cfg.TargetLang,
+			Style:      a.cfg.TranslationStyle,
+			Glossary:   a.cfg.Glossary,
+		}
+		saveHistory := a.cfg.HistoryEnabled
+		log.Printf("app capture selected text success: chars=%d target_lang=%q style=%q preview=%q", len(text), opts.TargetLang, opts.Style, previewText(text, 120))
 
 		a.setStatus("正在翻译...")
-		a.pushLoading(text)
+		a.pushLoading(text, opts.TargetLang)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
@@ -382,8 +432,17 @@ func (a *App) handleTranslate() {
 			}
 			a.setStatus(status)
 		}, func(reqCtx context.Context) error {
+			var partial strings.Builder
+			var lastEmit time.Time
 			var translateErr error
-			result, translateErr = a.client.Translate(reqCtx, text)
+			result, translateErr = a.client.TranslateStreamWithOptions(reqCtx, text, opts, func(delta string) {
+				partial.WriteString(delta)
+				now := time.Now()
+				if lastEmit.IsZero() || now.Sub(lastEmit) >= 60*time.Millisecond {
+					lastEmit = now
+					a.pushStream(text, partial.String(), opts.TargetLang)
+				}
+			})
 			return translateErr
 		})
 		if err != nil {
@@ -395,8 +454,19 @@ func (a *App) handleTranslate() {
 
 		elapsedMS := time.Since(startedAt).Milliseconds()
 		log.Printf("app translate success: elapsed_ms=%d result_chars=%d preview=%q", elapsedMS, len(result), previewText(result, 120))
+		if saveHistory && a.historyStore != nil {
+			if _, histErr := a.historyStore.Add(history.Entry{
+				Source:     text,
+				Result:     result,
+				TargetLang: opts.TargetLang,
+				Style:      opts.Style,
+				Origin:     "selection",
+			}); histErr != nil {
+				log.Printf("app record selection history failed: %v", histErr)
+			}
+		}
 		a.setStatus("就绪")
-		a.pushResult(text, result, elapsedMS)
+		a.pushResult(text, result, elapsedMS, opts.TargetLang)
 	}()
 }
 
@@ -421,6 +491,7 @@ func (a *App) handleOCRGo() {
 		a.pushError("", "OCR 已在设置中禁用")
 		return
 	}
+	a.stopWatch(false)
 
 	a.resultMu.Lock()
 	if a.busy {
@@ -467,9 +538,16 @@ func (a *App) handleOCRSelection(rect win.Rect) {
 		// Open the loading popup only after the screenshot is captured so the
 		// popup cannot appear inside the OCR selection, while still providing
 		// immediate feedback during recognition and translation.
-		a.pushLoading("")
+		opts := backend.TranslateOptions{
+			TargetLang: a.cfg.TargetLang,
+			Style:      a.cfg.TranslationStyle,
+			Glossary:   a.cfg.Glossary,
+		}
+		saveHistory := a.cfg.HistoryEnabled
+		smartMerge := a.cfg.SmartLineMerge
+		a.pushLoading("", opts.TargetLang)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
 		a.setStatus("正在识别 OCR 文本...")
@@ -483,8 +561,10 @@ func (a *App) handleOCRSelection(rect win.Rect) {
 			}
 			a.setStatus(status)
 		}, func(reqCtx context.Context) error {
+			ocrCtx, ocrCancel := context.WithTimeout(reqCtx, 45*time.Second)
 			var ocrErr error
-			text, ocrErr = a.client.OCRImage(reqCtx, pngBytes)
+			text, ocrErr = a.client.OCRImage(ocrCtx, pngBytes)
+			ocrCancel()
 			if ocrErr != nil {
 				return ocrErr
 			}
@@ -493,13 +573,25 @@ func (a *App) handleOCRSelection(rect win.Rect) {
 			if text == "" {
 				return errOCREmptyResult
 			}
+			if smartMerge {
+				text = textnorm.MergeLineBreaks(text)
+			}
 
-			// Update the existing popup as soon as OCR finishes, then keep the
-			// translation section in its loading state while translation runs.
-			a.pushLoading(text)
+			// Update the existing popup as soon as OCR finishes, then stream
+			// translation deltas into the popup.
+			a.pushLoading(text, opts.TargetLang)
 			a.setStatus("正在翻译 OCR 文本...")
 
-			translation, ocrErr = a.client.Translate(reqCtx, text)
+			var partial strings.Builder
+			var lastEmit time.Time
+			translation, ocrErr = a.client.TranslateStreamWithOptions(reqCtx, text, opts, func(delta string) {
+				partial.WriteString(delta)
+				now := time.Now()
+				if lastEmit.IsZero() || now.Sub(lastEmit) >= 60*time.Millisecond {
+					lastEmit = now
+					a.pushStream(text, partial.String(), opts.TargetLang)
+				}
+			})
 			if ocrErr != nil {
 				return ocrErr
 			}
@@ -530,8 +622,19 @@ func (a *App) handleOCRSelection(rect win.Rect) {
 
 		elapsedMS := time.Since(startedAt).Milliseconds()
 		log.Printf("app ocr translate success: elapsed_ms=%d source_chars=%d result_chars=%d source_preview=%q result_preview=%q", elapsedMS, len(text), len(translation), previewText(text, 80), previewText(translation, 80))
+		if saveHistory && a.historyStore != nil {
+			if _, histErr := a.historyStore.Add(history.Entry{
+				Source:     text,
+				Result:     translation,
+				TargetLang: opts.TargetLang,
+				Style:      opts.Style,
+				Origin:     "ocr",
+			}); histErr != nil {
+				log.Printf("app record ocr history failed: %v", histErr)
+			}
+		}
 		a.setStatus("就绪")
-		a.pushResult(text, translation, elapsedMS)
+		a.pushResult(text, translation, elapsedMS, opts.TargetLang)
 	}()
 }
 
@@ -541,14 +644,19 @@ func (a *App) finishBusy() {
 	a.resultMu.Unlock()
 }
 
-func (a *App) pushResult(source, result string, elapsedMS int64) {
+func (a *App) pushResult(source, result string, elapsedMS int64, targetLang string) {
 	a.resultMu.Lock()
 	a.source = source
 	a.result = result
 	a.lastErr = ""
 	a.elapsedMS = elapsedMS
+	a.resultTargetLang = targetLang
+	a.resultWatching = false
+	a.resultWatchPaused = false
+	a.resultWatchRect = nil
+	a.streamPending = false
 	a.resultMu.Unlock()
-	log.Printf("app push result: elapsed_ms=%d source_chars=%d result_chars=%d", elapsedMS, len(source), len(result))
+	log.Printf("app push result: elapsed_ms=%d target_lang=%q source_chars=%d result_chars=%d", elapsedMS, targetLang, len(source), len(result))
 	win.PostMessage(a.hwnd, wmTranslateDone, 0, 0)
 }
 
@@ -558,20 +666,47 @@ func (a *App) pushError(source, errMsg string) {
 	a.result = ""
 	a.lastErr = errMsg
 	a.elapsedMS = 0
+	a.resultWatching = false
+	a.resultWatchPaused = false
+	a.resultWatchRect = nil
+	a.streamPending = false
 	a.resultMu.Unlock()
 	log.Printf("app push error: source_chars=%d error=%q", len(source), errMsg)
 	win.PostMessage(a.hwnd, wmTranslateError, 0, 0)
 }
 
-func (a *App) pushLoading(source string) {
+func (a *App) pushLoading(source, targetLang string) {
 	a.resultMu.Lock()
 	a.source = source
 	a.result = ""
 	a.lastErr = ""
 	a.elapsedMS = 0
+	a.resultTargetLang = targetLang
+	a.resultWatching = false
+	a.resultWatchPaused = false
+	a.resultWatchRect = nil
+	a.streamPending = false
 	a.resultMu.Unlock()
-	log.Printf("app push loading: source_chars=%d preview=%q", len(source), previewText(source, 120))
+	log.Printf("app push loading: target_lang=%q source_chars=%d preview=%q", targetLang, len(source), previewText(source, 120))
 	win.PostMessage(a.hwnd, wmTranslateLoad, 0, 0)
+}
+
+func (a *App) pushStream(source, partial, targetLang string) {
+	a.resultMu.Lock()
+	a.source = source
+	a.result = partial
+	a.lastErr = ""
+	a.elapsedMS = 0
+	a.resultTargetLang = targetLang
+	a.resultWatching = false
+	a.resultWatchPaused = false
+	a.resultWatchRect = nil
+	shouldPost := !a.streamPending
+	a.streamPending = true
+	a.resultMu.Unlock()
+	if shouldPost {
+		win.PostMessage(a.hwnd, wmTranslateStream, 0, 0)
+	}
 }
 
 func (a *App) setStatus(status string) {
@@ -598,6 +733,10 @@ func (a *App) showTrayMenu() {
 	if a.cfg.OcrEnabled {
 		ocrToggleText = "禁用 OCR"
 	}
+	watchText := "实时监控翻译 (" + a.cfg.WatchHotkeyDisplay + ")"
+	if a.isWatchActive() {
+		watchText = "停止实时监控"
+	}
 
 	items := []win.MenuItem{
 		{ID: menuIDStatus, Text: "状态: " + a.status, Disabled: true},
@@ -605,6 +744,7 @@ func (a *App) showTrayMenu() {
 		{ID: menuIDOCR, Text: "OCR 快捷键: " + a.cfg.OcrHotkeyDisplay, Disabled: true},
 		{Separator: true},
 		{ID: menuIDTranslate, Text: "文本翻译"},
+		{ID: menuIDWatch, Text: watchText, Disabled: !a.cfg.OcrEnabled && !a.isWatchActive()},
 		{ID: menuIDToggleOCR, Text: ocrToggleText},
 		{Separator: true},
 		{ID: menuIDExit, Text: "退出"},
@@ -664,13 +804,14 @@ func (a *App) reloadSettings() {
 		a.pushError("", err.Error())
 		return
 	}
-	if next == a.cfg {
+	if reflect.DeepEqual(next, a.cfg) {
 		return
 	}
 	loggingChanged := next.LoggingEnabled != a.cfg.LoggingEnabled
 	portChanged := next.ServerPort != a.cfg.ServerPort
 	deviceChanged := next.AccelerationDevice != a.cfg.AccelerationDevice
 	threadsChanged := next.CpuThreads != a.cfg.CpuThreads
+	modelChanged := next.ActiveModelPath != a.cfg.ActiveModelPath
 	downloadChanged := next.ModelDownloadSource != a.cfg.ModelDownloadSource ||
 		next.ModelDownloadBaseURL != a.cfg.ModelDownloadBaseURL
 	if err := a.applySettings(next); err != nil {
@@ -678,7 +819,7 @@ func (a *App) reloadSettings() {
 		a.pushError("", err.Error())
 		return
 	}
-	if loggingChanged || portChanged || deviceChanged || threadsChanged || (downloadChanged && !config.ModelInstalled(a.baseDir)) {
+	if loggingChanged || portChanged || deviceChanged || threadsChanged || modelChanged || (downloadChanged && !config.ModelInstalled(a.baseDir)) {
 		go a.restartBackendForConfigChange(portChanged)
 	}
 }
@@ -698,6 +839,8 @@ func (a *App) applySettings(next config.Config) error {
 		a.cfg.HotkeyDisplay = prev.HotkeyDisplay
 		a.cfg.OcrHotkey = prev.OcrHotkey
 		a.cfg.OcrHotkeyDisplay = prev.OcrHotkeyDisplay
+		a.cfg.WatchHotkey = prev.WatchHotkey
+		a.cfg.WatchHotkeyDisplay = prev.WatchHotkeyDisplay
 		a.unregisterHotkeys()
 		if restoreErr := a.registerHotkeys(); restoreErr != nil {
 			log.Printf("app restore previous hotkeys failed (hotkeys unavailable): %v", restoreErr)
@@ -796,7 +939,9 @@ func (a *App) toggleOCR() {
 			}
 		}
 	} else {
+		a.stopWatch(true)
 		win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+		win.UnregisterHotKey(a.hwnd, hotkeyWatch)
 		a.cfg.OcrEnabled = false
 	}
 
@@ -941,9 +1086,13 @@ func (a *App) showTranslation() {
 	source := a.source
 	result := a.result
 	elapsedMS := a.elapsedMS
+	targetLang := a.resultTargetLang
+	watching := a.resultWatching
+	watchPaused := a.resultWatchPaused
+	watchRect := a.resultWatchRect
 	a.resultMu.Unlock()
 
-	if err := a.showWailsResult(source, result, "", false, elapsedMS); err != nil {
+	if err := a.showWailsResult(source, result, "", false, false, elapsedMS, targetLang, watching, watchPaused, watchRect, 20*time.Second); err != nil {
 		log.Printf("show translation wails popup failed: %v", err)
 		a.setStatus("翻译窗口启动失败")
 		return
@@ -955,9 +1104,13 @@ func (a *App) showError() {
 	a.resultMu.Lock()
 	source := a.source
 	errMsg := a.lastErr
+	targetLang := a.resultTargetLang
+	watching := a.resultWatching
+	watchPaused := a.resultWatchPaused
+	watchRect := a.resultWatchRect
 	a.resultMu.Unlock()
 
-	if err := a.showWailsResult(source, "", errMsg, false, 0); err != nil {
+	if err := a.showWailsResult(source, "", errMsg, false, false, 0, targetLang, watching, watchPaused, watchRect, 20*time.Second); err != nil {
 		log.Printf("show error wails popup failed: %v", err)
 		a.setStatus("错误窗口启动失败")
 		return
@@ -968,9 +1121,13 @@ func (a *App) showError() {
 func (a *App) showLoading() {
 	a.resultMu.Lock()
 	source := a.source
+	targetLang := a.resultTargetLang
+	watching := a.resultWatching
+	watchPaused := a.resultWatchPaused
+	watchRect := a.resultWatchRect
 	a.resultMu.Unlock()
 
-	if err := a.showWailsResult(source, "", "", true, 0); err != nil {
+	if err := a.showWailsResult(source, "", "", true, false, 0, targetLang, watching, watchPaused, watchRect, 20*time.Second); err != nil {
 		log.Printf("show loading wails popup failed: %v", err)
 		a.setStatus("加载窗口启动失败")
 		return
@@ -978,24 +1135,49 @@ func (a *App) showLoading() {
 	log.Printf("show loading wails popup success")
 }
 
-func (a *App) showWailsResult(source, result, errMsg string, loading bool, elapsedMS int64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+func (a *App) showStream() {
+	a.resultMu.Lock()
+	source := a.source
+	result := a.result
+	targetLang := a.resultTargetLang
+	watching := a.resultWatching
+	watchPaused := a.resultWatchPaused
+	watchRect := a.resultWatchRect
+	a.streamPending = false
+	a.resultMu.Unlock()
+
+	if err := a.showWailsResult(source, result, "", true, true, 0, targetLang, watching, watchPaused, watchRect, 3*time.Second); err != nil {
+		log.Printf("show stream wails popup failed: %v", err)
+	}
+}
+
+func (a *App) showWailsResult(source, result, errMsg string, loading, streaming bool, elapsedMS int64, targetLang string, watching, watchPaused bool, watchRect *uidaemon.WatchRect, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return a.ui.ShowResult(ctx, uidaemon.ResultPayload{
-		Source:    source,
-		Result:    result,
-		Error:     errMsg,
-		Loading:   loading,
-		ElapsedMS: elapsedMS,
+		Source:      source,
+		Result:      result,
+		Error:       errMsg,
+		Loading:     loading,
+		Streaming:   streaming,
+		TargetLang:  targetLang,
+		ElapsedMS:   elapsedMS,
+		Watching:    watching,
+		WatchPaused: watchPaused,
+		WatchRect:   watchRect,
 	})
 }
 
 func (a *App) handleUIDaemonEvent(event int) {
 	switch event {
-	case uidaemon.EventSettingsHidden, uidaemon.EventUIExited:
+	case uidaemon.EventSettingsHidden:
 		a.setMainWindowOpen(false)
 		// Always post for UI exit too: resumeHotkeys is idempotent and reading
 		// hotkeysSuspended from this callback goroutine would race the window thread.
+		win.PostMessage(a.hwnd, wmSettingsClosed, 0, 0)
+	case uidaemon.EventUIExited:
+		a.setMainWindowOpen(false)
+		win.PostMessage(a.hwnd, wmWatchStop, 0, 0)
 		win.PostMessage(a.hwnd, wmSettingsClosed, 0, 0)
 	case uidaemon.EventConfigSaved:
 		win.PostMessage(a.hwnd, wmSettingsClosed, 0, 0)
@@ -1005,6 +1187,12 @@ func (a *App) handleUIDaemonEvent(event int) {
 		win.PostMessage(a.hwnd, wmHotkeyResume, 0, 0)
 	case uidaemon.EventWakeBackend:
 		go a.ensureBackendReady()
+	case uidaemon.EventWatchStop:
+		win.PostMessage(a.hwnd, wmWatchStop, 0, 0)
+	case uidaemon.EventWatchTogglePause:
+		win.PostMessage(a.hwnd, wmWatchTogglePause, 0, 0)
+	case uidaemon.EventWatchReselect:
+		win.PostMessage(a.hwnd, wmWatchReselect, 0, 0)
 	}
 }
 
@@ -1051,6 +1239,9 @@ func mainWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case menuIDTranslate:
 			currentApp.openTranslate()
 			return 0
+		case menuIDWatch:
+			currentApp.handleWatchTrigger()
+			return 0
 		case menuIDToggleOCR:
 			currentApp.toggleOCR()
 			return 0
@@ -1075,7 +1266,22 @@ func mainWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case hotkeyOCR:
 			currentApp.handleOCRGo()
 			return 0
+		case hotkeyWatch:
+			currentApp.handleWatchTrigger()
+			return 0
 		}
+	case wmWatchStop:
+		log.Printf("main window proc: watch stop")
+		currentApp.stopWatch(false)
+		return 0
+	case wmWatchTogglePause:
+		log.Printf("main window proc: watch toggle pause")
+		currentApp.toggleWatchPause()
+		return 0
+	case wmWatchReselect:
+		log.Printf("main window proc: watch reselect")
+		currentApp.handleWatchReselect()
+		return 0
 	case wmTranslateDone:
 		log.Printf("main window proc: translate done")
 		currentApp.showTranslation()
@@ -1087,6 +1293,9 @@ func mainWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmTranslateLoad:
 		log.Printf("main window proc: translate loading")
 		currentApp.showLoading()
+		return 0
+	case wmTranslateStream:
+		currentApp.showStream()
 		return 0
 	case wmBackendStatus:
 		if err := win.ModifyTrayIcon(currentApp.hwnd, trayIconID, currentApp.icon, currentApp.trayTip(), wmTray); err != nil {

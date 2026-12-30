@@ -95,6 +95,33 @@ func (s *CallbackServer) Start() (url, token string, err error) {
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc(EndpointNotifyWatchAction, s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var payload WatchActionPayload
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&payload); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		var event int
+		switch payload.Action {
+		case "stop":
+			event = EventWatchStop
+		case "toggle-pause":
+			event = EventWatchTogglePause
+		case "reselect":
+			event = EventWatchReselect
+		default:
+			http.Error(w, "invalid watch action", http.StatusBadRequest)
+			return
+		}
+		if s.onEvent != nil {
+			s.onEvent(event)
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	}))
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 	s.token = token
@@ -167,6 +194,11 @@ func (c *NotifyClient) HotkeyHold(ctx context.Context, paused bool) error {
 // WakeBackend asks the host process to ensure the AI backend is started.
 func (c *NotifyClient) WakeBackend(ctx context.Context) error {
 	return c.post(ctx, EndpointNotifyWakeBackend, map[string]any{"ok": true})
+}
+
+// WatchAction sends a real-time watch control command ("stop", "toggle-pause", or "reselect") to the host.
+func (c *NotifyClient) WatchAction(ctx context.Context, action string) error {
+	return c.post(ctx, EndpointNotifyWatchAction, WatchActionPayload{Action: action})
 }
 
 func (c *NotifyClient) post(ctx context.Context, path string, body any) error {
